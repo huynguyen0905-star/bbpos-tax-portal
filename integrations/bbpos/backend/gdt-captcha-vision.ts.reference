@@ -1,0 +1,77 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/api/src/modules/accounting/gdt-captcha-vision.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+/**
+ * Đọc CAPTCHA của Cổng Cơ Quan Thuế (hoadondientu.gdt.gov.vn) bằng mô hình vision đã cấu hình.
+ *
+ * Nguyên tắc: đây là GỢI Ý, không phải tự động đăng nhập. Kết quả luôn được điền sẵn vào ô
+ * CAPTCHA và người dùng vẫn bấm Enter (hoặc sửa). Tính năng gợi ý này chỉ được lưu
+ * dưới dạng tham chiếu; gói độc lập không bật hay cấu hình nhà cung cấp AI.
+ *
+ * Vì sao phải rasterize: CAPTCHA CQT trả về SVG; các nhà cung cấp vision không nhận SVG.
+ * Vì sao có timeout: đọc CAPTCHA là phần phụ — AI chậm/lỗi thì bỏ qua, không được làm chậm
+ * hay chặn việc lấy ảnh CAPTCHA.
+ */
+import sharp from 'sharp';
+import { callChain } from '../ai/ai.service';
+
+const SYSTEM = `Bạn đọc mã CAPTCHA trong ảnh cho một cổng thông tin của Việt Nam.
+Ảnh chứa 4 đến 8 ký tự chữ và số, thường bị nghiêng, có đường kẻ nhiễu và chấm nhiễu.
+Chỉ trả về đúng chuỗi ký tự đọc được, chữ IN HOA, không dấu cách, không giải thích, không thêm chữ nào khác.
+Nếu không đọc được chắc chắn, trả về đúng một từ: KHONG_CHAC`;
+
+/** Chuỗi thô từ mô hình → chuỗi CAPTCHA dùng được; null khi không đủ tin. Hàm thuần, test được. */
+export function normalizeCaptchaGuess(raw: string | null | undefined): string | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  if (/^KHONG[\s_-]?CHAC\b/i.test(text)) return null;
+
+  // Tách thành các cụm chữ/số. Mô hình hay thêm lời dẫn ("mã CAPTCHA là: AB1234")
+  // nên lấy cụm CUỐI cùng đủ dài, không lấy cụm đầu.
+  const tokens = text.split(/[^A-Za-z0-9]+/).filter(Boolean).map((t) => t.toUpperCase());
+  const ok = (v: string) => v.length >= 4 && v.length <= 8;
+
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const cur = tokens[i];
+    // "AB 1234": chữ + số bị tách rời → ghép lại thành một mã.
+    if (i > 0) {
+      const prev = tokens[i - 1];
+      const joined = prev + cur;
+      if (ok(joined) && /^[A-Z]+$/.test(prev) && /^[0-9]+$/.test(cur)) return joined;
+      if (ok(joined) && /^[0-9]+$/.test(prev) && /^[A-Z]+$/.test(cur)) return joined;
+    }
+    if (ok(cur)) return cur;
+  }
+  return null;
+}
+
+const toPngDataUrl = async (source: string): Promise<string> => {
+  const s = source.trim();
+  if (!s.startsWith('<svg') && !/^data:image\/svg\+xml/i.test(s)) return s;
+  const svg = /^data:image\/svg\+xml[^,]*;base64,/i.test(s) ? Buffer.from(s.split(',')[1] ?? '', 'base64') : Buffer.from(s, 'utf8');
+  const png = await sharp(svg, { density: 300 }).resize({ width: 600 }).png().toBuffer();
+  return `data:image/png;base64,${png.toString('base64')}`;
+};
+
+/**
+ * Đọc CAPTCHA, trả gợi ý hoặc null. KHÔNG BAO GIỜ ném lỗi.
+ * `source` là data URL, chuỗi SVG thô, hoặc ảnh base64 đã chuẩn hoá ở gdt-portal-captcha.ts.
+ */
+export async function suggestCaptchaText(source: string, timeoutMs = 4500): Promise<string | null> {
+  try {
+    const image = await toPngDataUrl(source);
+    const run = callChain('vision', SYSTEM, [{ role: 'user', parts: [{ image }, { text: 'Đọc mã trong ảnh này.' }] }], 20, { temperature: 0 });
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs));
+    const out = await Promise.race([run, timeout]);
+    if (!out) return null;
+    return normalizeCaptchaGuess((out as { text: string }).text);
+  } catch {
+    return null;
+  }
+}

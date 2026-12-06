@@ -1,0 +1,90 @@
+{
+  "project": "bb-pos",
+  "sourceCommit": "5a4770105ed8f00b4858dabaf863461efd774a5d",
+  "status": "REFERENCE_ONLY_NOT_BUILT_NOT_EXECUTED",
+  "files": [
+    {
+      "path": "integrations/bbpos/backend/gdt-portal.controller.ts.reference",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-portal.controller.ts",
+      "sourceBlobSha1": "d3fe0a38152bc2a2f9f5a1d0695a60647a9013ac",
+      "sha256": "5f01b7d78583aff5be98ccedd231696a5c7df5f5ff41e5ca341becdce076d251",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/backend/input-invoice-artifacts.controller.ts.reference",
+      "sourcePath": "apps/api/src/modules/accounting/input-invoice-artifacts.controller.ts",
+      "sourceBlobSha1": "ed7cf77616ed0478872db1ff0de36a1a0b8c154d",
+      "sha256": "8ddfd68c0a164f19a94d03d502f58170b73e4a827b349dccb939395d6a86a0d4",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/backend/gdt-captcha-vision.ts.reference",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-captcha-vision.ts",
+      "sourceBlobSha1": "7063ec2c0751407ca73d7f6fcbe2852803db19c6",
+      "sha256": "7408b440c44e32bd30a557137cf252e188fb60f6f42b9d89733c25754c449e5e",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers.",
+        "Neutralized unverified terms-of-service comment; replaced example CAPTCHA characters."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/backend/input-invoice-qa.ts.reference",
+      "sourcePath": "apps/api/src/modules/accounting/input-invoice-qa.ts",
+      "sourceBlobSha1": "3ad9e88e94053c94387d6c0977d2a4e985cc984a",
+      "sha256": "895b02c2e2b7fb482afcfeecce9bdfd8ab647927ca07f9ee30bdbe23cca4284d",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/frontend/cqtCaptchaText.ts.reference",
+      "sourcePath": "apps/web/src/pages/cqtCaptchaText.ts",
+      "sourceBlobSha1": "7732ea812b931d8458f43c9002222178489a94b5",
+      "sha256": "e16a879cc2d4534ef1abe5e90cdb66fe57ea72752aa2d6dd3909f67742172d4a",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/frontend/cqtDateRange.ts.reference",
+      "sourcePath": "apps/web/src/pages/cqtDateRange.ts",
+      "sourceBlobSha1": "4b99e4a271112c233156ea635a8d08a04cd3d936",
+      "sha256": "e5457abdeeb83cdf78ecae683bf83222ecd29af3ac989e8ee4d07f132701439b",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/frontend/CqtDateRangePicker.tsx.reference",
+      "sourcePath": "apps/web/src/pages/CqtDateRangePicker.tsx",
+      "sourceBlobSha1": "162d411e1658a8fe06657128115d7d3d70311040",
+      "sha256": "67802aba5b8dd1c3d2b16ab974d27b214f09be71ae8a670d4e2df073cd7d2377",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/frontend/CqtHtmlViewModal.tsx.reference",
+      "sourcePath": "apps/web/src/pages/CqtHtmlViewModal.tsx",
+      "sourceBlobSha1": "aa4b65c6835ec9c2eb4bd43c3931fa2c9e254ce8",
+      "sha256": "f8d2025f849af04bfc002ece827830fc228f4f767fc352d9ca8b54f0b222f159",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers."
+      ]
+    },
+    {
+      "path": "integrations/bbpos/frontend/cqt/CqtShared.tsx.reference",
+      "sourcePath": "apps/web/src/pages/cqt/CqtShared.tsx",
+      "sourceBlobSha1": "3d5aaebe379c3479768ce00125e32ede5f6205da",
+      "sha256": "bc516aca055a8d1d03d033a258c0e8175138081524daaa2121802c4a7486a9c2",
+      "changes": [
+        "Added reference-only header; original imports remain as integration pointers.",
+        "Neutralized default UI note so it does not imply that AI is enabled."
+      ]
+    }
+  ]
+}

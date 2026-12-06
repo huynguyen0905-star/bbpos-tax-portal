@@ -1,0 +1,67 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/api/src/modules/accounting/input-invoice-qa.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+export type InputInvoiceQaFlag = 'trang_thai' | 'chua_ma' | 'lech_thue' | 'ncc_rui_ro';
+export type InvoiceRelationType = 'REPLACEMENT' | 'ADJUSTMENT';
+export type InvoiceQaLine = { lineTotal: number | string | null; vatAmount: number | string | null; vatRate?: number | string | null };
+
+export function deriveInputInvoiceQaFlags(input: {
+  gdtInvoiceStatus?: string | number | null;
+  gdtProcessStatus?: string | number | null;
+  subtotal?: number | string | null;
+  vat?: number | string | null;
+  lines?: InvoiceQaLine[];
+  sellerStatus?: string | null;
+  sellerStatusSource?: string | null;
+}): InputInvoiceQaFlag[] {
+  const flags: InputInvoiceQaFlag[] = [];
+  const invoiceStatus = String(input.gdtInvoiceStatus ?? '').trim();
+  const processStatus = String(input.gdtProcessStatus ?? '').trim();
+  if (['4', '5', '6', '7'].includes(invoiceStatus)) flags.push('trang_thai');
+  if (['2', '4'].includes(processStatus)) flags.push('chua_ma');
+
+  const lines = input.lines ?? [];
+  const headerVat = Number(input.vat ?? 0);
+  if (lines.length > 0 && Number.isFinite(headerVat)) {
+    const recordedTax = lines.some((line) => Number(line.vatAmount ?? 0) !== 0);
+    const lineTax = lines.reduce((sum, line) => {
+      const amount = Number(line.lineTotal ?? 0);
+      const tax = Number(line.vatAmount ?? 0);
+      const rate = Number(line.vatRate ?? 0);
+      return sum + (recordedTax ? tax : (Number.isFinite(rate) ? amount * rate / 100 : 0));
+    }, 0);
+    const tolerance = recordedTax ? 10 : Math.max(1000, Math.abs(headerVat) * 0.005);
+    if (Math.abs(headerVat - lineTax) > tolerance) flags.push('lech_thue');
+  }
+
+  // Only trust an explicit status returned by the GDT lookup source; never infer from the seller's name.
+  const inactive = input.sellerStatusSource === 'gdt' && /ngừng|ngưng|không hoạt động|bỏ địa chỉ|chấm dứt|đóng mã|tạm ngừng|tạm nghỉ|phá sản|inactive|closed|dissolved/i.test(input.sellerStatus ?? '');
+  if (inactive) flags.push('ncc_rui_ro');
+  return flags;
+}
+
+export function invoiceRelationEventKey(originalInvoiceId: string, relatedInvoiceId: string, relationType: InvoiceRelationType) {
+  return `relation:${originalInvoiceId}:${relatedInvoiceId}:${relationType}`;
+}
+
+export function reconcileEventKey(kind: 'missing' | 'not_listed', identity: { invoiceId?: string; sellerTax?: string; series?: string; invoiceNo?: string; from?: string; to?: string }) {
+  if (kind === 'not_listed') return `not_listed:${identity.invoiceId}:${identity.from ?? ''}:${identity.to ?? ''}`;
+  return `missing:${(identity.sellerTax ?? '').trim()}|${(identity.series ?? '').trim()}|${(identity.invoiceNo ?? '').trim()}`;
+}
+
+export function validateInvoiceRelation(originalInvoiceId: string, relatedInvoiceId: string, relationType: string): string | null {
+  if (originalInvoiceId === relatedInvoiceId) return 'Không thể liên kết hóa đơn với chính nó';
+  if (relationType !== 'REPLACEMENT' && relationType !== 'ADJUSTMENT') return 'Loại quan hệ không hợp lệ';
+  return null;
+}
+
+export function nextInvoiceEventStatus(current: string, action: 'ACKNOWLEDGED' | 'RESOLVED'): 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED' {
+  if (current === 'RESOLVED') return 'RESOLVED';
+  return action;
+}

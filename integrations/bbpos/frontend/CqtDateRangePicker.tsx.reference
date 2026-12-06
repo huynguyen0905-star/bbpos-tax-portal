@@ -1,0 +1,60 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/web/src/pages/CqtDateRangePicker.tsx
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import { presetRange, type RangePreset } from './cqtDateRange';
+
+const GRID: [RangePreset, string][] = [
+  ['today', 'Hôm nay'], ['thisWeek', 'Tuần này'], ['thisMonth', 'Tháng này'], ['thisYear', 'Năm nay'],
+  ['yesterday', 'Hôm qua'], ['lastWeek', 'Tuần trước'], ['lastMonth', 'Tháng trước'], ['lastYear', 'Năm trước'],
+  ...Array.from({ length: 12 }, (_, i): [RangePreset, string] => [`month:${i + 1}` as RangePreset, `Tháng ${i + 1}`]),
+  ['quarter:1', 'Quý I'], ['quarter:2', 'Quý II'], ['quarter:3', 'Quý III'], ['quarter:4', 'Quý IV'],
+  ['thisQuarter', 'Quý này'], ['lastQuarter', 'Quý trước'], ['firstHalf', '6 tháng đầu năm'], ['secondHalf', '6 tháng cuối năm'],
+];
+const vi = (iso: string) => iso.split('-').reverse().join('/');
+
+/** Chọn khoảng ngày kiểu bảng tra cứu hóa đơn: ô "Từ ngày – Đến ngày", nút Tìm kiếm và lưới mốc nhanh. Chỉ đổi giá trị khi bấm Tìm kiếm hoặc chọn mốc. */
+export default function CqtDateRangePicker({ from, to, onChange }: { from: string; to: string; onChange: (r: { from: string; to: string }) => void }) {
+  const [open, setOpen] = useState(false);
+  const [f, setF] = useState(from); const [t, setT] = useState(to);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { setF(from); setT(to); }, [from, to]);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', away); document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
+  }, [open]);
+  const valid = !!f && !!t && f <= t;
+  return (
+    <div ref={ref} style={{ position: 'relative', display: 'inline-block' }}>
+      <button type="button" className="btn" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        Ngày lập hóa đơn: <b>{vi(from)} → {vi(to)}</b>
+      </button>
+      {open && (
+        <div role="dialog" aria-label="Chọn khoảng ngày" style={{ position: 'absolute', zIndex: 30, top: '100%', left: 0, marginTop: 6, padding: 12, background: 'var(--color-bg)', border: '1px solid var(--color-border)', borderRadius: 12, boxShadow: '0 8px 24px rgba(0,0,0,.14)', minWidth: 460, maxWidth: '92vw' }}>
+          <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 10, flexWrap: 'wrap' }}>
+            <span>Từ ngày - Đến ngày</span>
+            <input type="date" className="input" value={f} onChange={(e) => setF(e.target.value)} aria-label="Từ ngày" />
+            <span>→</span>
+            <input type="date" className="input" value={t} onChange={(e) => setT(e.target.value)} aria-label="Đến ngày" />
+            <button type="button" className="btn primary" disabled={!valid} onClick={() => { onChange({ from: f, to: t }); setOpen(false); }}>Tìm kiếm</button>
+          </div>
+          {!valid && <div role="alert" className="muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 6 }}>Từ ngày phải trước hoặc bằng đến ngày.</div>}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 4 }}>
+            {GRID.map(([key, label]) => (
+              <button key={key} type="button" className="btn" style={{ padding: '6px 4px', fontSize: 'var(--text-xs)' }} onClick={() => { onChange(presetRange(key)); setOpen(false); }}>{label}</button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

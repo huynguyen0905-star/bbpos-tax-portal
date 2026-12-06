@@ -1,0 +1,615 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/api/src/modules/accounting/gdt-portal.controller.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+import { BadRequestException, Body, ConflictException, Controller, Get, NotFoundException, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { ArtifactError, inlineZipHtml, safeUnzip, sha256 } from './input-invoice-artifacts';
+import { z } from 'zod';
+import { and, audit, db, desc, eq, inArray, parse, Perm, sql } from '../../common';
+import { StepUp } from '../../security';
+import type { AuthUser } from '../../auth';
+import * as s from '../../schema';
+import { deriveInputInvoiceQaFlags } from './input-invoice-qa';
+import { inheritPartyKind } from './accounting.service';
+import { captchaDataUrl } from './gdt-portal-captcha';
+import { suggestCaptchaText } from './gdt-captcha-vision';
+import { GdtPortalClient, GdtPortalError, GdtPortalSessionExpired, type GdtBranch, type GdtSession } from './gdt-portal.client';
+import { buildPurchaseSearch, dateIso, mapGdtHeader, mapGdtLines, purchasePlans } from './gdt-portal.mapping';
+import { mapSoldDetail, syncSoldRange, type SoldHeader } from './gdt-sold';
+import { parseSoldListXlsx } from './sold-list-import';
+
+const CONFIG_ID = 'main';
+const SESSION_ID = 'main';
+/** Mốc lấy CAPTCHA gần nhất — chặn tự lấy lại quá dày sau khi người dùng gõ sai. */
+let lastChallengeAt = 0;
+const MAX_RANGE_DAYS = 31;
+const MAX_PAGES_PER_CHAIN = 300;
+const MAX_INVOICES_PER_RUN = 1000;
+/** CQT giới hạn query ~5 ngày/lần trước khi block IP */
+const CHUNK_DAYS = 5;
+/** Nghỉ giữa các chunk để tránh CQT rate-limit/block IP (ms) */
+const INTER_CHUNK_DELAY_MS = 3000;
+const ACTIVE_RUNS = ['QUEUED', 'RUNNING'];
+const QA_MESSAGE: Record<string, string> = {
+  trang_thai: 'Trạng thái hóa đơn từ CQT cần kế toán rà soát.',
+  chua_ma: 'Hóa đơn chưa được cấp mã hoặc CQT từ chối; cần kiểm tra trước khi kê khai.',
+  lech_thue: 'Tiền thuế trên hóa đơn lệch với dòng hàng; cần đối chiếu.',
+  ncc_rui_ro: 'MST người bán có trạng thái không hoạt động theo dữ liệu GDT.',
+};
+
+function parseTokenExpiry(token: string): Date | null {
+  try {
+    const part = token.split('.')[1]; if (!part) return null;
+    const payload = JSON.parse(Buffer.from(part, 'base64url').toString('utf8')) as { exp?: unknown };
+    const exp = Number(payload.exp); return Number.isFinite(exp) ? new Date(exp * 1000) : null;
+  } catch { return null; }
+}
+function maskTax(value: string | null | undefined) { return value ? `${value.slice(0, 4)}••••${value.slice(-3)}` : ''; }
+function isoDateRequired(v: string) {
+  const d = dateIso(v); if (!d) throw new BadRequestException('Ngày phải theo định dạng YYYY-MM-DD'); return d;
+}
+function monthRanges(from: string, to: string) {
+  const ranges: { from: string; to: string }[] = [];
+  let cursor = new Date(`${from}T00:00:00Z`); const end = new Date(`${to}T00:00:00Z`);
+  while (cursor <= end) {
+    const monthEnd = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 0));
+    const partEnd = monthEnd < end ? monthEnd : end;
+    ranges.push({ from: cursor.toISOString().slice(0, 10), to: partEnd.toISOString().slice(0, 10) });
+    cursor = new Date(Date.UTC(partEnd.getUTCFullYear(), partEnd.getUTCMonth(), partEnd.getUTCDate() + 1));
+  }
+  return ranges;
+}
+/** Chia date range thành các chunk tối đa `size` ngày (tránh CQT block IP) */
+function chunkDays(from: string, to: string, size: number) {
+  const chunks: { from: string; to: string }[] = [];
+  let cursor = new Date(`${from}T00:00:00Z`); const end = new Date(`${to}T00:00:00Z`);
+  while (cursor <= end) {
+    const chunkEnd = new Date(cursor.getTime() + (size - 1) * 86_400_000);
+    const partEnd = chunkEnd < end ? chunkEnd : end;
+    chunks.push({ from: cursor.toISOString().slice(0, 10), to: partEnd.toISOString().slice(0, 10) });
+    cursor = new Date(partEnd.getTime() + 86_400_000);
+  }
+  return chunks;
+}
+function normTax(v: unknown) { return String(v ?? '').replace(/[^0-9-]/g, ''); }
+
+@Controller('input-invoice-cqt')
+export class GdtPortalController {
+  private readonly client = new GdtPortalClient();
+
+  @Perm('integration.manage') @Get('config')
+  async config() {
+    const [cfg] = await db.select().from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    const [session] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    const [lastRun] = await db.select({ id: s.inputInvoiceSyncRuns.id, status: s.inputInvoiceSyncRuns.status, createdAt: s.inputInvoiceSyncRuns.createdAt, completedAt: s.inputInvoiceSyncRuns.completedAt })
+      .from(s.inputInvoiceSyncRuns).orderBy(desc(s.inputInvoiceSyncRuns.createdAt)).limit(1);
+    return { configured: !!cfg, enabled: !!cfg?.enabled, companyTax: cfg?.companyTax ?? null, accountMask: cfg ? maskTax(cfg.companyTax) : null,
+      connected: !!session?.accessToken && (!session.tokenExpiresAt || session.tokenExpiresAt.getTime() > Date.now()), expiresAt: session?.tokenExpiresAt ?? null,
+      lastRun: lastRun ?? null };
+  }
+
+  @StepUp() @Perm('integration.manage') @Put('config')
+  async saveConfig(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ companyTax: z.string().trim().regex(/^\d{10}(-\d{3})?$/, 'MST gồm 10 hoặc 13 chữ số'), username: z.string().trim().min(3).max(200).optional(), password: z.string().min(1).max(500).optional(), enabled: z.boolean().default(true) }).strict(), body);
+    const [old] = await db.select().from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    const username = b.username || old?.username; const password = b.password || old?.password;
+    if (!username || !password) throw new BadRequestException('Nhập tài khoản/MST và mật khẩu cổng hóa đơn điện tử');
+    await db.insert(s.gdtPortalConfig).values({ id: CONFIG_ID, companyTax: b.companyTax, username, password, enabled: b.enabled, updatedBy: req.user.id, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: s.gdtPortalConfig.id, set: { companyTax: b.companyTax, username, password, enabled: b.enabled, updatedBy: req.user.id, updatedAt: new Date() } });
+    if (!b.enabled || (old && (old.companyTax !== b.companyTax || (b.username && b.username !== old.username) || (b.password && b.password !== old.password)))) {
+      await db.update(s.gdtPortalSessions).set({ accessToken: null, sessionCookies: null, tokenExpiresAt: null, challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    }
+    await audit(db, { userId: req.user.id, action: 'UPDATE', entity: 'gdt_portal_config', entityId: CONFIG_ID, detail: { changed: ['companyTax', b.username ? 'username' : null, b.password ? 'password' : null, 'enabled'].filter(Boolean), enabled: b.enabled } });
+    return { ok: true, configured: true, enabled: b.enabled };
+  }
+
+  @Perm('cash.manage') @Get('status')
+  async status() {
+    const [cfg] = await db.select({ enabled: s.gdtPortalConfig.enabled, companyTax: s.gdtPortalConfig.companyTax }).from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    const [session] = await db.select({ accessToken: s.gdtPortalSessions.accessToken, tokenExpiresAt: s.gdtPortalSessions.tokenExpiresAt, challengeId: s.gdtPortalSessions.challengeId, challengeExpiresAt: s.gdtPortalSessions.challengeExpiresAt }).from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    const connected = !!cfg?.enabled && !!session?.accessToken && (!session.tokenExpiresAt || session.tokenExpiresAt.getTime() > Date.now());
+    const [lastRun] = await db.select({ id: s.inputInvoiceSyncRuns.id, status: s.inputInvoiceSyncRuns.status, fromDate: s.inputInvoiceSyncRuns.fromDate, toDate: s.inputInvoiceSyncRuns.toDate,
+      pageCount: s.inputInvoiceSyncRuns.pageCount, foundCount: s.inputInvoiceSyncRuns.foundCount, importedCount: s.inputInvoiceSyncRuns.importedCount, warningCount: s.inputInvoiceSyncRuns.warningCount,
+      errorSummary: s.inputInvoiceSyncRuns.errorSummary, warnings: s.inputInvoiceSyncRuns.warnings, createdAt: s.inputInvoiceSyncRuns.createdAt, completedAt: s.inputInvoiceSyncRuns.completedAt })
+      .from(s.inputInvoiceSyncRuns).orderBy(desc(s.inputInvoiceSyncRuns.createdAt)).limit(1);
+    return { configured: !!cfg, enabled: !!cfg?.enabled, companyTax: cfg?.companyTax ?? null, connected, expiresAt: session?.tokenExpiresAt ?? null,
+      captchaPending: !!session?.challengeId && !!session.challengeExpiresAt && session.challengeExpiresAt.getTime() > Date.now(), lastRun: lastRun ?? null };
+  }
+
+  /** Lấy CAPTCHA mới, lưu challenge, kèm gợi ý đọc từ vision (best-effort, không chặn). */
+  private async newChallenge(): Promise<{ challengeId: string; image: string; expiresAt: Date }> {
+    const challenge = await this.client.startCaptcha();
+    const image = captchaDataUrl(challenge.content);
+    const challengeId = crypto.randomUUID(); const expiresAt = new Date(Date.now() + 5 * 60_000);
+    await db.insert(s.gdtPortalSessions).values({ id: SESSION_ID, challengeId, challengeKey: challenge.key, challengeCookies: challenge.cookies, challengeExpiresAt: expiresAt, accessToken: null, sessionCookies: null, tokenExpiresAt: null, updatedAt: new Date() })
+      .onConflictDoUpdate({ target: s.gdtPortalSessions.id, set: { challengeId, challengeKey: challenge.key, challengeCookies: challenge.cookies, challengeExpiresAt: expiresAt, updatedAt: new Date() } });
+    return { challengeId, image, expiresAt };
+  }
+
+  @Perm('cash.manage') @Post('captcha')
+  async captcha() {
+    const [cfg] = await db.select().from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    if (!cfg?.enabled) throw new BadRequestException('Kết nối CQT chưa được bật bởi quản trị viên tích hợp.');
+    try {
+      return await this.newChallenge();
+    } catch (error) { throw this.httpError(error); }
+  }
+
+  /**
+   * Đọc chữ trong ảnh CAPTCHA đã phát cho người dùng. Tách khỏi lần lấy ảnh để ảnh hiện ra
+   * ngay (trước đây phải chờ mô hình AI 4–5 giây mới thấy ảnh). Chỉ là gợi ý: sai vẫn sửa được.
+   */
+  @Perm('cash.manage') @Post('captcha/suggest')
+  async captchaSuggest(@Body() body: unknown) {
+    const b = parse(z.object({ image: z.string().min(32).max(3_000_000) }).strict(), body);
+    const suggestion = await suggestCaptchaText(b.image, 8_000);
+    return { suggestion };
+  }
+
+  @Perm('cash.manage') @Post('login')
+  async login(@Body() body: unknown) {
+    const b = parse(z.object({ challengeId: z.string().uuid(), captcha: z.string().trim().min(1).max(100) }).strict(), body);
+    const [cfg] = await db.select().from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    if (!cfg?.enabled) throw new BadRequestException('Kết nối CQT chưa được bật.');
+    const [session] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    if (!session?.challengeId || session.challengeId !== b.challengeId || !session.challengeExpiresAt || session.challengeExpiresAt.getTime() <= Date.now()) throw new ConflictException('CAPTCHA đã hết hạn; hãy lấy ảnh mới.');
+    const captchaKey = session.challengeKey;
+    if (!captchaKey) throw new ConflictException('CAPTCHA đã hết hạn; hãy lấy ảnh mới.');
+    try {
+      const signed = await this.client.login({ username: cfg.username, password: cfg.password, captcha: b.captcha, key: captchaKey, cookies: session.challengeCookies ?? {} });
+      const expiresAt = parseTokenExpiry(signed.token);
+      await db.update(s.gdtPortalSessions).set({ accessToken: signed.token, sessionCookies: signed.cookies, tokenExpiresAt: expiresAt, challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      return { connected: true, expiresAt };
+    } catch (error) {
+      // CAPTCHA challenge is one-shot; never retain it after a failed credential/CAPTCHA attempt.
+      await db.update(s.gdtPortalSessions).set({ challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      // Lấy sẵn ảnh mới để người dùng không phải bấm thêm một lần. Giới hạn 1 lần / 3 giây để
+      // không biến lần gõ sai thành chuỗi request dồn dập lên cổng thuế.
+      let fresh: { challengeId: string; image: string; expiresAt: Date } | null = null;
+      if (Date.now() - lastChallengeAt > 3_000) {
+        lastChallengeAt = Date.now();
+        try { fresh = await this.newChallenge(); } catch { fresh = null; }
+      }
+      const mapped = this.httpError(error);
+      if (fresh) throw new ConflictException({ message: (mapped as Error).message, code: 'CAPTCHA_RETRY', captcha: fresh });
+      throw mapped;
+    }
+  }
+
+  @Perm('cash.manage') @Post('logout')
+  async logout() {
+    await db.update(s.gdtPortalSessions).set({ accessToken: null, sessionCookies: null, tokenExpiresAt: null, challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    return { connected: false };
+  }
+
+  /** User-triggered detail hydration; only fills line rows that are not already present/classified. */
+  @Perm('cash.manage') @Post(':invoiceId/detail')
+  async fetchDetail(@Param('invoiceId') invoiceId: string, @Req() req: { user: AuthUser }) {
+    if (!z.string().uuid().safeParse(invoiceId).success) throw new BadRequestException('Mã hóa đơn không hợp lệ');
+    const [invoice] = await db.select().from(s.inputInvoices).where(eq(s.inputInvoices.id, invoiceId));
+    if (!invoice) throw new NotFoundException('Không tìm thấy hóa đơn');
+    // Nhánh tin cậy: gdtBranch/ttxly do CQT trả. Ký tự 'M' trong ký hiệu chỉ là gợi ý (đã có fallback nhánh còn lại).
+    const isMttSeries = invoice.gdtBranch === 'sco-query' || invoice.gdtProcessStatus === '8' || /^\d[A-Z]\d{2}M/i.test(invoice.series ?? '');
+    const primaryBranch: 'query' | 'sco-query' = isMttSeries || invoice.gdtBranch === 'sco-query' ? 'sco-query' : 'query';
+    const fallbackBranch: 'query' | 'sco-query' = primaryBranch === 'sco-query' ? 'query' : 'sco-query';
+    const [sessionRow] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    if (!sessionRow?.accessToken || (sessionRow.tokenExpiresAt && sessionRow.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Phiên CQT đã hết hạn; kết nối lại rồi thử lại.');
+    try {
+      let session: GdtSession = { token: sessionRow.accessToken, cookies: sessionRow.sessionCookies ?? {} };
+      const params = { nbmst: invoice.sellerTax, khmshdon: invoice.gdtTemplateNo || '1', khhdon: invoice.series, shdon: invoice.invoiceNo };
+      let result: { data: Record<string, unknown>; cookies: Record<string, string> };
+      try {
+        result = await this.client.detail(session, primaryBranch, params);
+      } catch (err) {
+        if (err instanceof GdtPortalSessionExpired) throw err;
+        result = await this.client.detail(session, fallbackBranch, params);
+      }
+      session = { ...session, cookies: result.cookies };
+      let detailData = result.data;
+      let lines = mapGdtLines(detailData);
+      if (!lines.length) {
+        try {
+          const alt = await this.client.detail(session, fallbackBranch, params);
+          session = { ...session, cookies: alt.cookies };
+          const altLines = mapGdtLines(alt.data);
+          if (altLines.length || Object.keys(alt.data).length > Object.keys(detailData).length) {
+            detailData = alt.data;
+            lines = altLines;
+          }
+        } catch { /* ignore fallback error if primary returned empty object */ }
+      }
+      await this.saveSession(session);
+      const cqtIssuedAt = dateIso(detailData.tdlap);
+      const cqtBuyerTax = typeof detailData.nmmst === 'string' && detailData.nmmst.trim() ? detailData.nmmst.trim() : null;
+      const cqtBuyerName = typeof detailData.nmten === 'string' && detailData.nmten.trim() ? detailData.nmten.trim() : null;
+      const mergedCertDetail = {
+        ...(invoice.certDetail && typeof invoice.certDetail === 'object' && !Array.isArray(invoice.certDetail) ? invoice.certDetail as Record<string, unknown> : {}),
+        cqtDetail: detailData,
+        mccqt: typeof detailData.mhdon === 'string' && detailData.mhdon.trim() ? detailData.mhdon.trim() : null,
+      };
+      if (!lines.length) {
+        await db.update(s.inputInvoices).set({
+          certDetail: mergedCertDetail,
+          ...(!invoice.xml && cqtIssuedAt ? { issuedAt: cqtIssuedAt } : {}),
+          ...(cqtBuyerTax && !invoice.buyerTax ? { buyerTax: cqtBuyerTax } : {}),
+          ...(cqtBuyerName && !invoice.buyerName ? { buyerName: cqtBuyerName } : {}),
+        }).where(eq(s.inputInvoices.id, invoiceId));
+        return { id: invoiceId, lineCount: 0, cqtDetail: detailData, message: 'CQT không trả dòng hàng cho hóa đơn này.' };
+      }
+      const summaryText = lines.slice(0, 4).map((l) => l.description).join('; ') + (lines.length > 4 ? ` (+${lines.length - 4} dòng)` : '');
+      const saved = await db.transaction(async (tx) => {
+        const existing = await tx.select({ id: s.inputInvoiceLines.id, itemType: s.inputInvoiceLines.itemType }).from(s.inputInvoiceLines).where(eq(s.inputInvoiceLines.invoiceId, invoiceId));
+        if (existing.length) {
+          await tx.update(s.inputInvoices).set({
+            certDetail: mergedCertDetail,
+            ...(!invoice.xml && cqtIssuedAt ? { issuedAt: cqtIssuedAt } : {}),
+            ...(cqtBuyerTax && !invoice.buyerTax ? { buyerTax: cqtBuyerTax } : {}),
+            ...(cqtBuyerName && !invoice.buyerName ? { buyerName: cqtBuyerName } : {}),
+            ...(!invoice.summary && summaryText ? { summary: summaryText.slice(0, 500) } : {}),
+          }).where(eq(s.inputInvoices.id, invoiceId));
+          return { count: existing.length, preserved: true, summary: invoice.summary || summaryText.slice(0, 500) };
+        }
+        await tx.insert(s.inputInvoiceLines).values(lines.map((line) => ({ invoiceId, lineNo: line.lineNo, description: line.description, unit: line.unit, qty: String(line.qty), unitPrice: String(line.unitPrice), lineTotal: String(line.lineTotal), vatRate: String(line.vatRate), vatAmount: String(line.vatAmount), source: 'CQT', derivedFields: line.derived, discount: line.discount == null ? null : String(line.discount) })));
+        const flags = deriveInputInvoiceQaFlags({ gdtInvoiceStatus: invoice.gdtInvoiceStatus, gdtProcessStatus: invoice.gdtProcessStatus, subtotal: invoice.subtotal, vat: invoice.vat, lines });
+        await tx.update(s.inputInvoices).set({
+          qaFlags: flags,
+          qaCheckedAt: new Date(),
+          certDetail: mergedCertDetail,
+          ...(!invoice.xml && cqtIssuedAt ? { issuedAt: cqtIssuedAt } : {}),
+          ...(cqtBuyerTax && !invoice.buyerTax ? { buyerTax: cqtBuyerTax } : {}),
+          ...(cqtBuyerName && !invoice.buyerName ? { buyerName: cqtBuyerName } : {}),
+          ...(!invoice.summary && summaryText ? { summary: summaryText.slice(0, 500) } : {}),
+        }).where(eq(s.inputInvoices.id, invoiceId));
+        for (const flag of flags) {
+          const eventKey = `qa:${invoiceId}:${flag}`;
+          await tx.insert(s.inputInvoiceEvents).values({ invoiceId, eventKey, kind: flag, status: 'OPEN', message: QA_MESSAGE[flag] ?? flag, details: { flag, source: 'CQT_DETAIL' } })
+            .onConflictDoUpdate({ target: s.inputInvoiceEvents.eventKey, set: { kind: flag, message: QA_MESSAGE[flag] ?? flag, details: { flag, source: 'CQT_DETAIL' }, status: sql`CASE WHEN ${s.inputInvoiceEvents.status} = 'RESOLVED' THEN 'OPEN' ELSE ${s.inputInvoiceEvents.status} END` } });
+        }
+        await audit(tx, { userId: req.user.id, action: 'GDT_DETAIL', entity: 'input_invoice', entityId: invoiceId, detail: { lineCount: lines.length, qaFlags: flags } });
+        return { count: lines.length, preserved: false, summary: invoice.summary || summaryText.slice(0, 500) };
+      });
+      return { id: invoiceId, lineCount: saved.count, preservedExistingLines: saved.preserved, summary: saved.summary, lines, cqtDetail: detailData };
+    } catch (error) { throw this.httpError(error); }
+  }
+
+  /** Tải dòng hàng từ CQT cho nhiều hóa đơn cùng lúc (tối đa 25 hóa đơn/lượt để tránh bị CQT chặn tần suất). */
+  @Perm('cash.manage') @Post('fetch-details-batch')
+  async fetchDetailsBatch(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ invoiceIds: z.array(z.string().uuid()).min(1).max(25) }), body);
+    let okCount = 0; let totalLines = 0; const errors: string[] = [];
+    for (const id of b.invoiceIds) {
+      try {
+        const res = await this.fetchDetail(id, req);
+        if (res.lineCount > 0) { okCount++; totalLines += res.lineCount; }
+      } catch (e: any) {
+        const msg = e?.response?.message || e?.message || 'Lỗi tải dòng';
+        errors.push(msg);
+        if (String(msg).includes('hết hạn')) break;
+      }
+    }
+    return { okCount, totalLines, errors };
+  }
+
+  @Perm('cash.manage') @Post('sync')
+  async startSync(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ from: z.string().trim(), to: z.string().trim(), challengeId: z.string().uuid().optional(), captcha: z.string().trim().min(1).max(100).optional() }).strict(), body);
+    const from = isoDateRequired(b.from); const to = isoDateRequired(b.to);
+    if (from > to) throw new BadRequestException('Ngày bắt đầu phải trước hoặc bằng ngày kết thúc');
+    if ((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 + 1 > MAX_RANGE_DAYS) throw new BadRequestException('Đồng bộ thủ công giới hạn tối đa 31 ngày mỗi lượt');
+    const [cfg] = await db.select({ enabled: s.gdtPortalConfig.enabled, companyTax: s.gdtPortalConfig.companyTax }).from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    if (!cfg?.enabled) throw new BadRequestException('Kết nối CQT chưa được bật.');
+    let scoCaptcha: { ckey: string; cvalue: string } | null = null;
+    const [run] = await db.transaction(async (tx) => {
+      const [session] = await tx.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID)).for('update');
+      if (!session?.accessToken || (session.tokenExpiresAt && session.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Chưa kết nối CQT hoặc phiên đã hết hạn. Lấy CAPTCHA và đăng nhập lại.');
+      const [active] = await tx.select({ id: s.inputInvoiceSyncRuns.id }).from(s.inputInvoiceSyncRuns).where(inArray(s.inputInvoiceSyncRuns.status, ACTIVE_RUNS)).orderBy(desc(s.inputInvoiceSyncRuns.createdAt)).limit(1).for('update');
+      if (active) throw new ConflictException('Đang có một lượt đồng bộ CQT chạy.');
+      if (b.captcha && session.challengeKey && (!b.challengeId || session.challengeId === b.challengeId) && (!session.challengeExpiresAt || session.challengeExpiresAt.getTime() > Date.now())) {
+        scoCaptcha = { ckey: session.challengeKey, cvalue: b.captcha };
+        await tx.update(s.gdtPortalSessions).set({ challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      }
+      return tx.insert(s.inputInvoiceSyncRuns).values({ fromDate: from, toDate: to, status: 'QUEUED', createdBy: req.user.id }).returning({ id: s.inputInvoiceSyncRuns.id });
+    });
+    void this.executeSync(run.id, from, to, req.user.id, cfg.companyTax, scoCaptcha);
+    return { runId: run.id, status: 'QUEUED' };
+  }
+
+  /**
+   * Kéo hóa đơn BÁN RA trong khoảng ≤ 31 ngày vào bảng gdt_sold_invoices (không đụng input_invoices). Chạy đồng bộ, chỉ đọc từ CQT.
+   * Đường dẫn bán ra CHƯA kiểm với CQT thật: lỗi/404 được báo lại trong `warnings`, không ghi gì khác.
+   */
+  @Perm('cash.manage') @Post('sold/sync')
+  async syncSold(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ from: z.string().trim(), to: z.string().trim(), challengeId: z.string().uuid().optional(), captcha: z.string().trim().min(1).max(100).optional(), resume: z.object({ cursor: z.string().max(4000).nullable(), size: z.number().int().min(10).max(1000), found: z.number().int().min(0).max(100000), total: z.number().int().min(0).max(1000000).nullable() }).optional() }).strict(), body);
+    const from = isoDateRequired(b.from); const to = isoDateRequired(b.to);
+    if (from > to) throw new BadRequestException('Ngày bắt đầu phải trước hoặc bằng ngày kết thúc');
+    if ((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 + 1 > MAX_RANGE_DAYS) throw new BadRequestException('Giới hạn tối đa 31 ngày mỗi lượt');
+    const [cfg] = await db.select({ enabled: s.gdtPortalConfig.enabled }).from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    if (!cfg?.enabled) throw new BadRequestException('Kết nối CQT chưa được bật.');
+    let captcha: { ckey: string; cvalue: string } | null = null; let session: GdtSession | null = null;
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID)).for('update');
+      if (!row?.accessToken || (row.tokenExpiresAt && row.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Chưa kết nối CQT hoặc phiên đã hết hạn. Đăng nhập lại.');
+      session = { token: row.accessToken, cookies: row.sessionCookies ?? {} };
+      if (b.captcha && row.challengeKey && (!b.challengeId || row.challengeId === b.challengeId) && (!row.challengeExpiresAt || row.challengeExpiresAt.getTime() > Date.now())) {
+        captcha = { ckey: row.challengeKey, cvalue: b.captcha };
+        await tx.update(s.gdtPortalSessions).set({ challengeId: null, challengeKey: null, challengeCookies: null, challengeExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      }
+    });
+    const result = await syncSoldRange({
+      client: this.client, session: session!, captcha,
+      saveSession: (x) => this.saveSession(x),
+      save: (h, branch) => this.upsertSold(h, branch),
+    }, from, to, b.resume ?? null);
+    await audit(db, { userId: req.user.id, action: 'GDT_SOLD_SYNC', entity: 'gdt_sold_invoices', entityId: `${from}_${to}`, detail: { found: result.found, saved: result.saved, pages: result.pages } });
+    return { from, to, ...result };
+  }
+
+  /** Danh sách hóa đơn bán ra đã lưu theo khoảng ngày lập, kèm tổng. */
+  @Perm('cash.manage') @Get('sold')
+  async listSold(@Query() q: Record<string, string>) {
+    const from = q.from ? isoDateRequired(q.from) : null; const to = q.to ? isoDateRequired(q.to) : null;
+    const c = [] as ReturnType<typeof sql>[];
+    if (from) c.push(sql`${s.gdtSoldInvoices.issuedAt} >= ${from}`);
+    if (to) c.push(sql`${s.gdtSoldInvoices.issuedAt} <= ${to}`);
+    const isCash = sql`(${s.gdtSoldInvoices.gdtBranch} = 'sco-query' OR ${s.gdtSoldInvoices.gdtProcessStatus} = '8')`;
+    if (q.kind === 'cash') c.push(isCash); else if (q.kind === 'regular') c.push(sql`NOT COALESCE(${isCash}, false)`);
+    if (q.q) c.push(sql`(${s.gdtSoldInvoices.invoiceNo} ILIKE ${'%' + q.q + '%'} OR ${s.gdtSoldInvoices.buyerName} ILIKE ${'%' + q.q + '%'} OR ${s.gdtSoldInvoices.buyerTax} ILIKE ${'%' + q.q + '%'})`);
+    const where = c.length ? and(...c) : undefined;
+    const pageSize = Math.min(parseInt(q.pageSize ?? '50') || 50, 200); const page = Math.max(parseInt(q.page ?? '1') || 1, 1);
+    const items = await db.select().from(s.gdtSoldInvoices).where(where).orderBy(sql`${s.gdtSoldInvoices.issuedAt} DESC NULLS LAST, ${s.gdtSoldInvoices.invoiceNo} DESC`).limit(pageSize).offset((page - 1) * pageSize);
+    const [agg] = await db.select({ n: sql<number>`count(*)::int`, subtotal: sql<string>`coalesce(sum(${s.gdtSoldInvoices.subtotal}),0)`, vat: sql<string>`coalesce(sum(${s.gdtSoldInvoices.vat}),0)`, total: sql<string>`coalesce(sum(${s.gdtSoldInvoices.total}),0)`,
+      cashRegister: sql<number>`count(*) FILTER (WHERE ${s.gdtSoldInvoices.gdtBranch} = 'sco-query' OR ${s.gdtSoldInvoices.gdtProcessStatus} = '8')::int` }).from(s.gdtSoldInvoices).where(where);
+    const [last] = await db.select({ at: sql<string | null>`max(${s.gdtSoldInvoices.syncedAt})` }).from(s.gdtSoldInvoices);
+    return { page, pageSize, total: agg.n, items, summary: { subtotal: Number(agg.subtotal), vat: Number(agg.vat), total: Number(agg.total), cashRegister: agg.cashRegister }, lastSyncedAt: last?.at ?? null };
+  }
+
+  /** Chi tiết một hóa đơn bán ra lấy từ CQT (cần phiên đã đăng nhập). Không lưu dòng hàng; chỉ điền tên/MST/địa chỉ người mua còn trống. */
+  @Perm('cash.manage') @Post('sold/:id/detail')
+  async soldDetail(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    if (!z.string().uuid().safeParse(id).success) throw new BadRequestException('Mã hóa đơn không hợp lệ');
+    const [inv] = await db.select().from(s.gdtSoldInvoices).where(eq(s.gdtSoldInvoices.id, id));
+    if (!inv) throw new NotFoundException('Không tìm thấy hóa đơn bán ra');
+    const [row] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    if (!row?.accessToken || (row.tokenExpiresAt && row.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Phiên CQT đã hết hạn; đăng nhập lại rồi thử lại.');
+    let session: GdtSession = { token: row.accessToken, cookies: row.sessionCookies ?? {} };
+    const primary: 'query' | 'sco-query' = inv.gdtBranch === 'sco-query' || inv.gdtProcessStatus === '8' ? 'sco-query' : 'query';
+    const params = { nbmst: inv.sellerTax, khmshdon: inv.templateNo || '1', khhdon: inv.series, shdon: inv.invoiceNo };
+    try {
+      let result: { data: Record<string, unknown>; cookies: Record<string, string> };
+      try { result = await this.client.detail(session, primary, params); }
+      catch (err) { if (err instanceof GdtPortalSessionExpired) throw err; result = await this.client.detail(session, primary === 'sco-query' ? 'query' : 'sco-query', params); }
+      session = { ...session, cookies: result.cookies }; await this.saveSession(session);
+      const info = mapSoldDetail(result.data); const lines = mapGdtLines(result.data);
+      const patch: Record<string, string> = {};
+      if (!inv.buyerName && info.buyer.name) patch.buyerName = info.buyer.name;
+      if (!inv.buyerTax && info.buyer.tax) patch.buyerTax = info.buyer.tax;
+      if (!inv.buyerAddress && info.buyer.address) patch.buyerAddress = info.buyer.address;
+      if (Object.keys(patch).length) await db.update(s.gdtSoldInvoices).set(patch).where(eq(s.gdtSoldInvoices.id, id));
+      await audit(db, { userId: req.user.id, action: 'GDT_SOLD_DETAIL', entity: 'gdt_sold_invoices', entityId: id, detail: { lineCount: lines.length, filled: Object.keys(patch) } });
+      return { id, ...info, lines, lineCount: lines.length, filled: Object.keys(patch) };
+    } catch (error) { throw this.httpError(error); }
+  }
+
+  /** Nhập bảng kê bán ra (Excel "Xuất excel" của cổng CQT): đường 1 CAPTCHA do người dùng tự làm trên cổng. Chỉ nhận hóa đơn của MST công ty. */
+  @Perm('cash.manage') @Post('sold/import')
+  async importSold(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ filename: z.string().trim().min(1).max(200), base64: z.string().min(4).max(14_000_000) }).strict(), body);
+    const bytes = new Uint8Array(Buffer.from(b.base64.replace(/^data:[^,]*,/, ''), 'base64'));
+    if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new BadRequestException('Tệp rỗng hoặc vượt 10 MB');
+    let parsed; try { parsed = await parseSoldListXlsx(bytes); } catch (e) { throw new BadRequestException(e instanceof Error ? e.message : 'Không đọc được tệp.'); }
+    const [cfg] = await db.select({ companyTax: s.gdtPortalConfig.companyTax }).from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, CONFIG_ID));
+    const own = (cfg?.companyTax ?? '').replace(/[^0-9-]/g, '');
+    let created = 0; let updated = 0; let foreign = 0; let cash = 0;
+    for (const h of parsed.headers) {
+      if (own && h.sellerTax.replace(/[^0-9-]/g, '') !== own) { foreign++; continue; }
+      const isCash = h.gdtProcessStatus === '8'; const r = await this.upsertSold(h, isCash ? 'sco-query' : 'query');
+      if (r.created) created++; else updated++; if (isCash) cash++;
+    }
+    const warnings = [...parsed.skipped.slice(0, 20)]; if (parsed.skipped.length > 20) warnings.push(`… và ${parsed.skipped.length - 20} dòng khác không đọc được.`);
+    if (foreign) warnings.push(`${foreign} dòng có MST người bán khác MST công ty nên không nhập.`);
+    await audit(db, { userId: req.user.id, action: 'GDT_SOLD_IMPORT', entity: 'gdt_sold_invoices', entityId: b.filename.slice(0, 80), detail: { read: parsed.headers.length, created, updated, foreign, skipped: parsed.skipped.length } });
+    return { filename: b.filename, read: parsed.headers.length, created, updated, cashRegister: cash, skipped: parsed.skipped.length, foreign, warnings };
+  }
+
+  /** Bản thể hiện HTML của hóa đơn bán ra do CQT cấp (từ gói ZIP tải qua phiên CQT). Không lưu; chỉ để xem. */
+  @Perm('cash.manage') @Post('sold/:id/view')
+  async soldView(@Param('id') id: string, @Req() req: { user: AuthUser }) {
+    if (!z.string().uuid().safeParse(id).success) throw new BadRequestException('Mã hóa đơn không hợp lệ');
+    const [inv] = await db.select().from(s.gdtSoldInvoices).where(eq(s.gdtSoldInvoices.id, id));
+    if (!inv) throw new NotFoundException('Không tìm thấy hóa đơn bán ra');
+    const [row] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    if (!row?.accessToken || (row.tokenExpiresAt && row.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Phiên CQT đã hết hạn; đăng nhập lại rồi thử lại.');
+    let session: GdtSession = { token: row.accessToken, cookies: row.sessionCookies ?? {} };
+    const cash = inv.gdtBranch === 'sco-query' || inv.gdtProcessStatus === '8';
+    const branches: ('query' | 'sco-query')[] = cash ? ['sco-query', 'query'] : ['query', 'sco-query'];
+    let last: unknown = null;
+    for (const branch of branches) {
+      try {
+        const r = await this.client.exportXml(session, branch, { nbmst: inv.sellerTax, khhdon: inv.series, shdon: inv.invoiceNo, khmshdon: inv.templateNo });
+        session = { ...session, cookies: r.cookies }; await this.saveSession(session);
+        let html: string;
+        try { html = inlineZipHtml(safeUnzip(r.bytes)); }
+        catch (e) { throw new GdtPortalError(e instanceof ArtifactError ? e.message : 'CQT không trả bản thể hiện HTML cho hóa đơn này (chỉ có XML).', 'XML_UNAVAILABLE'); }
+        await audit(db, { userId: req.user.id, action: 'GDT_SOLD_VIEW', entity: 'gdt_sold_invoices', entityId: id, detail: { branch, sha256: sha256(r.bytes) } });
+        return { id, html, sha256: sha256(r.bytes), branch };
+      } catch (e) {
+        last = e;
+        if (e instanceof GdtPortalSessionExpired) break;
+        if (e instanceof GdtPortalError && e.code !== 'XML_UNAVAILABLE') break;
+      }
+    }
+    throw this.httpError(last);
+  }
+
+  /** Thống kê theo tháng lập (12 tháng gần nhất có dữ liệu) cho dải chọn tháng. */
+  @Perm('cash.manage') @Get('sold-months')
+  async soldMonths() {
+    const rows = await db.select({ month: sql<string>`left(${s.gdtSoldInvoices.issuedAt}, 7)`, count: sql<number>`count(*)::int`, total: sql<string>`coalesce(sum(${s.gdtSoldInvoices.total}),0)`,
+      cash: sql<number>`count(*) FILTER (WHERE ${s.gdtSoldInvoices.gdtBranch} = 'sco-query' OR ${s.gdtSoldInvoices.gdtProcessStatus} = '8')::int` })
+      .from(s.gdtSoldInvoices).where(sql`${s.gdtSoldInvoices.issuedAt} IS NOT NULL`).groupBy(sql`left(${s.gdtSoldInvoices.issuedAt}, 7)`).orderBy(sql`left(${s.gdtSoldInvoices.issuedAt}, 7) DESC`).limit(24);
+    return { months: rows.map((r) => ({ month: r.month, count: r.count, cash: r.cash, total: Number(r.total) })) };
+  }
+
+  private async upsertSold(h: SoldHeader, branch: GdtBranch) {
+    const [old] = await db.select({ id: s.gdtSoldInvoices.id }).from(s.gdtSoldInvoices).where(and(eq(s.gdtSoldInvoices.sellerTax, h.sellerTax), eq(s.gdtSoldInvoices.templateNo, h.templateNo), eq(s.gdtSoldInvoices.series, h.series), eq(s.gdtSoldInvoices.invoiceNo, h.invoiceNo)));
+    const values = { buyerTax: h.buyerTax, buyerName: h.buyerName, buyerAddress: h.buyerAddress, issuedAt: h.issuedAt, subtotal: String(h.subtotal), vat: String(h.vat), total: String(h.total), currency: h.currency, exchangeRate: String(h.exchangeRate), gdtInvoiceStatus: h.gdtInvoiceStatus, gdtProcessStatus: h.gdtProcessStatus, gdtBranch: branch, syncedAt: new Date() };
+    if (old) { const upd: Record<string, unknown> = { ...values }; for (const k of ['buyerTax', 'buyerName', 'buyerAddress']) if (upd[k] == null) delete upd[k]; await db.update(s.gdtSoldInvoices).set(upd).where(eq(s.gdtSoldInvoices.id, old.id)); return { created: false }; }
+    await db.insert(s.gdtSoldInvoices).values({ sellerTax: h.sellerTax, templateNo: h.templateNo, series: h.series, invoiceNo: h.invoiceNo, ...values });
+    return { created: true };
+  }
+
+  @Perm('cash.manage') @Get('sync/:id')
+  async syncStatus(@Param('id') id: string) {
+    if (!z.string().uuid().safeParse(id).success) throw new BadRequestException('Mã lượt đồng bộ không hợp lệ');
+    const [run] = await db.select().from(s.inputInvoiceSyncRuns).where(eq(s.inputInvoiceSyncRuns.id, id));
+    if (!run) throw new NotFoundException('Không tìm thấy lượt đồng bộ');
+    return run;
+  }
+
+  private async executeSync(runId: string, from: string, to: string, userId: string, companyTax: string, scoCaptcha: { ckey: string; cvalue: string } | null = null) {
+    const warnings: string[] = []; let pageCount = 0, foundCount = 0, importedCount = 0; let partial = false;
+    try {
+      await db.update(s.inputInvoiceSyncRuns).set({ status: 'RUNNING', startedAt: new Date() }).where(eq(s.inputInvoiceSyncRuns.id, runId));
+      const [sessionRow] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      if (!sessionRow?.accessToken) throw new GdtPortalSessionExpired();
+      let session: GdtSession = { token: sessionRow.accessToken, cookies: sessionRow.sessionCookies ?? {} };
+      const chunks = chunkDays(from, to, CHUNK_DAYS);
+      // 1) Đồng bộ toàn bộ Hóa đơn điện tử thường (nhánh `query`, ttxly 5, 6, 7) xuyên suốt tất cả các chunk trong kỳ
+      outerQuery: for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+        const range = chunks[chunkIdx];
+        if (chunkIdx > 0) await new Promise<void>((r) => setTimeout(r, INTER_CHUNK_DELAY_MS));
+        const queryPlans = purchasePlans(range.from, range.to).filter((p) => p.branch === 'query');
+        for (const plan of queryPlans) {
+          let cursor: string | null = null; const seen = new Set<string>(); let chainPages = 0; let branchFound = 0; let expectedTotal: number | null = null;
+          const chunkLabel = `${range.from}→${range.to} [${chunkIdx + 1}/${chunks.length}]`;
+          for (;;) {
+            if (chainPages >= MAX_PAGES_PER_CHAIN || foundCount >= MAX_INVOICES_PER_RUN) { warnings.push('Đạt giới hạn an toàn của lượt đồng bộ; có thể tiếp tục bằng kỳ nhỏ hơn.'); partial = true; break outerQuery; }
+            await db.update(s.inputInvoiceSyncRuns).set({ currentBranch: `${chunkLabel} ${plan.branch}`, currentState: cursor, pageCount, foundCount, importedCount }).where(eq(s.inputInvoiceSyncRuns.id, runId));
+            const page = await this.client.queryPage(session, { branch: plan.branch, search: buildPurchaseSearch(range.from, range.to, plan.processStatus), state: cursor, size: 50 });
+            session = { ...session, cookies: page.cookies }; await this.saveSession(session);
+            pageCount++; chainPages++; if (expectedTotal === null && page.total !== null) expectedTotal = page.total;
+            for (const row of page.datas) {
+              foundCount++; branchFound++;
+              try {
+                const header = mapGdtHeader(row);
+                if (header.buyerTax && normTax(header.buyerTax) !== normTax(companyTax)) { warnings.push('Bỏ qua một hóa đơn có MST người mua khác tài khoản đang kết nối.'); partial = true; continue; }
+                const result = await this.upsertInvoice(header, plan.branch, userId); if (result.created) importedCount++;
+              } catch (error) { warnings.push(`Bỏ qua một dòng không nhận dạng được: ${this.safeError(error)}`); partial = true; }
+            }
+            cursor = page.state;
+            if (!cursor) {
+              if (expectedTotal !== null && expectedTotal > branchFound) { warnings.push(`${plan.branch}: CQT báo ${expectedTotal} hóa đơn nhưng chỉ trả ${branchFound}; kỳ này cần đồng bộ lại.`); partial = true; }
+              break;
+            }
+            if (seen.has(cursor)) { warnings.push(`${plan.branch}: cursor lặp lại; dừng chain để tránh vòng lặp.`); partial = true; break; }
+            seen.add(cursor);
+          }
+        }
+      }
+
+      // 2) Đồng bộ nhánh Hóa đơn máy tính tiền (`sco-query`) trên toàn kỳ `from → to`
+      // Cổng GDT hiện bắt buộc mã CAPTCHA 1 lần (`ckey`/`cvalue`) cho mỗi truy vấn `sco-query`.
+      const scoPlans = purchasePlans(from, to).filter((p) => p.branch === 'sco-query');
+      for (const plan of scoPlans) {
+        let cursor: string | null = null; const seen = new Set<string>(); let chainPages = 0; let branchFound = 0; let expectedTotal: number | null = null;
+        for (;;) {
+          if (chainPages >= MAX_PAGES_PER_CHAIN || foundCount >= MAX_INVOICES_PER_RUN) { break; }
+          await db.update(s.inputInvoiceSyncRuns).set({ currentBranch: `${from}→${to} ${plan.branch}`, currentState: cursor, pageCount, foundCount, importedCount }).where(eq(s.inputInvoiceSyncRuns.id, runId));
+          let page;
+          try {
+            page = await this.client.queryPage(session, { branch: plan.branch, search: buildPurchaseSearch(from, to, plan.processStatus), state: cursor, size: 50, captcha: chainPages === 0 ? scoCaptcha : null });
+          } catch (error) {
+            if (error instanceof GdtPortalError && (error.code === 'CAPTCHA_REQUIRED' || error.code === 'BRANCH_UNAVAILABLE' || error.code === 'PORTAL_HTTP')) {
+              if (error.code === 'CAPTCHA_REQUIRED') {
+                warnings.push('Đã kéo đủ hóa đơn điện tử thường (query). Nhánh hóa đơn máy tính tiền (sco-query) hiện được Cổng CQT yêu cầu nhập CAPTCHA riêng từng lần tra cứu (mở ⚙ CQT → Lấy CAPTCHA nếu cần kéo thêm HĐ máy tính tiền).');
+              } else {
+                warnings.push(`Nhánh ${plan.branch}: ${error.message}`);
+              }
+              break;
+            }
+            throw error;
+          }
+          session = { ...session, cookies: page.cookies }; await this.saveSession(session);
+          pageCount++; chainPages++; if (expectedTotal === null && page.total !== null) expectedTotal = page.total;
+          for (const row of page.datas) {
+            foundCount++; branchFound++;
+            try {
+              const header = mapGdtHeader(row);
+              if (header.buyerTax && normTax(header.buyerTax) !== normTax(companyTax)) { warnings.push('Bỏ qua một hóa đơn có MST người mua khác tài khoản đang kết nối.'); partial = true; continue; }
+              const result = await this.upsertInvoice(header, plan.branch, userId); if (result.created) importedCount++;
+            } catch (error) { warnings.push(`Bỏ qua một dòng không nhận dạng được: ${this.safeError(error)}`); partial = true; }
+          }
+          cursor = page.state;
+          if (!cursor) break;
+          if (seen.has(cursor)) break;
+          seen.add(cursor);
+        }
+      }
+
+      await this.storeSession(session);
+      await db.update(s.inputInvoiceSyncRuns).set({ status: partial ? 'PARTIAL' : 'SUCCESS', currentBranch: null, currentState: null, pageCount, foundCount, importedCount, warningCount: warnings.length, warnings, completedAt: new Date() }).where(eq(s.inputInvoiceSyncRuns.id, runId));
+      await audit(db, { userId, action: 'GDT_SYNC', entity: 'input_invoice_sync_run', entityId: runId, detail: { from, to, pageCount, foundCount, importedCount, warnings: warnings.length } });
+    } catch (error) {
+      const msg = this.safeError(error); const isSession = error instanceof GdtPortalSessionExpired;
+      if (isSession) await db.update(s.gdtPortalSessions).set({ accessToken: null, sessionCookies: null, tokenExpiresAt: null, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+      await db.update(s.inputInvoiceSyncRuns).set({ status: foundCount ? 'PARTIAL' : 'FAILED', currentBranch: null, currentState: null, pageCount, foundCount, importedCount, warningCount: warnings.length, warnings, errorSummary: msg, completedAt: new Date() }).where(eq(s.inputInvoiceSyncRuns.id, runId));
+      await audit(db, { userId, action: 'GDT_SYNC_FAILED', entity: 'input_invoice_sync_run', entityId: runId, detail: { from, to, pageCount, foundCount, importedCount, code: error instanceof GdtPortalError ? error.code : 'ERROR' } });
+    }
+  }
+
+  private async upsertInvoice(header: ReturnType<typeof mapGdtHeader>, branch: GdtBranch, userId: string) {
+    return db.transaction(async (tx) => {
+      const [old] = await tx.select().from(s.inputInvoices).where(and(eq(s.inputInvoices.sellerTax, header.sellerTax), eq(s.inputInvoices.series, header.series), eq(s.inputInvoices.invoiceNo, header.invoiceNo))).for('update');
+      const now = new Date();
+      let invoiceId: string; let created = false;
+      if (old) {
+        invoiceId = old.id;
+        // sco-query (HĐ máy tính tiền) là nhánh cụ thể hơn → luôn ưu tiên; không tạo bản ghi thứ 2 vì khóa (MST bán, ký hiệu, số HĐ) duy nhất.
+        const preferredBranch = branch === 'sco-query' ? 'sco-query' : (old.gdtBranch && old.gdtBranch !== 'mtt-query' ? old.gdtBranch : branch);
+        await tx.update(s.inputInvoices).set({
+          gdtListedAt: now, gdtInvoiceStatus: header.gdtInvoiceStatus ?? old.gdtInvoiceStatus, gdtProcessStatus: header.gdtProcessStatus ?? old.gdtProcessStatus,
+          gdtBranch: preferredBranch, gdtTemplateNo: header.gdtTemplateNo ?? old.gdtTemplateNo,
+          ...(old.xml ? {} : { sellerName: old.sellerName ?? header.sellerName, issuedAt: header.issuedAt ?? old.issuedAt, subtotal: old.subtotal === '0' ? String(header.subtotal) : old.subtotal, vat: old.vat === '0' ? String(header.vat) : old.vat, total: old.total === '0' ? String(header.total) : old.total, summary: old.summary ?? header.summary }),
+        }).where(eq(s.inputInvoices.id, old.id));
+      } else {
+        const [row] = await tx.insert(s.inputInvoices).values({ sellerTax: header.sellerTax, sellerName: header.sellerName, series: header.series, invoiceNo: header.invoiceNo, issuedAt: header.issuedAt,
+          subtotal: String(header.subtotal), vat: String(header.vat), total: String(header.total), summary: header.summary, gdtListedAt: now, gdtInvoiceStatus: header.gdtInvoiceStatus,
+          gdtProcessStatus: header.gdtProcessStatus, gdtBranch: branch, gdtTemplateNo: header.gdtTemplateNo, createdBy: userId }).returning({ id: s.inputInvoices.id });
+        invoiceId = row.id; created = true;
+        await inheritPartyKind(tx, [header.sellerTax]);
+      }
+      const [current] = await tx.select({ qaFlags: s.inputInvoices.qaFlags }).from(s.inputInvoices).where(eq(s.inputInvoices.id, invoiceId));
+      const lines = await tx.select({ lineTotal: s.inputInvoiceLines.lineTotal, vatAmount: s.inputInvoiceLines.vatAmount, vatRate: s.inputInvoiceLines.vatRate }).from(s.inputInvoiceLines).where(eq(s.inputInvoiceLines.invoiceId, invoiceId));
+      const flags = deriveInputInvoiceQaFlags({ gdtInvoiceStatus: header.gdtInvoiceStatus, gdtProcessStatus: header.gdtProcessStatus, vat: old?.vat ?? header.vat, lines });
+      await tx.update(s.inputInvoices).set({ qaFlags: flags, qaCheckedAt: now }).where(eq(s.inputInvoices.id, invoiceId));
+      for (const flag of flags) {
+        const eventKey = `qa:${invoiceId}:${flag}`;
+        await tx.insert(s.inputInvoiceEvents).values({ invoiceId, eventKey, kind: flag, status: 'OPEN', message: QA_MESSAGE[flag] ?? flag, details: { gdtInvoiceStatus: header.gdtInvoiceStatus, gdtProcessStatus: header.gdtProcessStatus } })
+          .onConflictDoUpdate({ target: s.inputInvoiceEvents.eventKey, set: { kind: flag, message: QA_MESSAGE[flag] ?? flag, details: { gdtInvoiceStatus: header.gdtInvoiceStatus, gdtProcessStatus: header.gdtProcessStatus }, status: sql`CASE WHEN ${s.inputInvoiceEvents.status} = 'RESOLVED' THEN 'OPEN' ELSE ${s.inputInvoiceEvents.status} END` } });
+      }
+      for (const flag of (current?.qaFlags ?? []).filter((x) => !flags.includes(x as never))) {
+        await tx.update(s.inputInvoiceEvents).set({ status: 'RESOLVED', resolvedAt: now, resolvedBy: userId }).where(and(eq(s.inputInvoiceEvents.eventKey, `qa:${invoiceId}:${flag}`), sql`${s.inputInvoiceEvents.status} <> 'RESOLVED'`));
+      }
+      return { id: invoiceId, created };
+    });
+  }
+
+  private async saveSession(session: GdtSession) {
+    await db.update(s.gdtPortalSessions).set({ sessionCookies: session.cookies, accessToken: session.token, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+  }
+  private async storeSession(session: GdtSession) { await this.saveSession(session); }
+  private safeError(error: unknown) {
+    if (error instanceof GdtPortalError) return error.message.slice(0, 240);
+    return 'Lỗi khi đồng bộ hóa đơn từ cổng CQT.';
+  }
+  private httpError(error: unknown) {
+    if (error instanceof GdtPortalError) return new BadRequestException(error.message);
+    return new BadRequestException('Không hoàn tất được kết nối cổng CQT. Thử lấy CAPTCHA mới hoặc kiểm tra tài khoản.');
+  }
+}

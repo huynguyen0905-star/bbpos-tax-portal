@@ -1,0 +1,57 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/web/src/pages/cqtDateRange.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+/** Khoảng ngày nhanh cho Cổng Cơ Quan Thuế (Hôm nay, Tuần này, Tháng N, Quý…). Hàm thuần, tuần bắt đầu từ thứ Hai. */
+export type DateRange = { from: string; to: string };
+export type RangePreset = 'today' | 'yesterday' | 'thisWeek' | 'lastWeek' | 'thisMonth' | 'lastMonth' | 'thisYear' | 'lastYear'
+  | 'thisQuarter' | 'lastQuarter' | 'firstHalf' | 'secondHalf' | `month:${number}` | `quarter:${1 | 2 | 3 | 4}`;
+
+const pad = (n: number) => String(n).padStart(2, '0');
+const iso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const day = (y: number, m: number, d: number) => new Date(y, m, d);
+const monthRange = (y: number, m: number): DateRange => ({ from: iso(day(y, m, 1)), to: iso(day(y, m + 1, 0)) });
+const quarterRange = (y: number, q: number): DateRange => ({ from: iso(day(y, (q - 1) * 3, 1)), to: iso(day(y, q * 3, 0)) });
+
+export function presetRange(preset: RangePreset, now = new Date()): DateRange {
+  const y = now.getFullYear(), m = now.getMonth(), d = now.getDate();
+  const dow = (now.getDay() + 6) % 7; // 0 = thứ Hai
+  switch (preset) {
+    case 'today': return { from: iso(now), to: iso(now) };
+    case 'yesterday': { const t = day(y, m, d - 1); return { from: iso(t), to: iso(t) }; }
+    case 'thisWeek': return { from: iso(day(y, m, d - dow)), to: iso(day(y, m, d - dow + 6)) };
+    case 'lastWeek': return { from: iso(day(y, m, d - dow - 7)), to: iso(day(y, m, d - dow - 1)) };
+    case 'thisMonth': return monthRange(y, m);
+    case 'lastMonth': return monthRange(y, m - 1);
+    case 'thisYear': return { from: `${y}-01-01`, to: `${y}-12-31` };
+    case 'lastYear': return { from: `${y - 1}-01-01`, to: `${y - 1}-12-31` };
+    case 'thisQuarter': return quarterRange(y, Math.floor(m / 3) + 1);
+    case 'lastQuarter': { const q = Math.floor(m / 3); return q === 0 ? quarterRange(y - 1, 4) : quarterRange(y, q); }
+    case 'firstHalf': return { from: `${y}-01-01`, to: `${y}-06-30` };
+    case 'secondHalf': return { from: `${y}-07-01`, to: `${y}-12-31` };
+    default: {
+      const mm = /^month:(\d+)$/.exec(preset); if (mm) return monthRange(y, Number(mm[1]) - 1);
+      const qq = /^quarter:(\d)$/.exec(preset); if (qq) return quarterRange(y, Number(qq[1]));
+      throw new Error(`Không hỗ trợ khoảng ngày: ${preset}`);
+    }
+  }
+}
+
+/** Cổng CQT chỉ cho tra cứu tối đa một tháng mỗi lượt: chia khoảng dài thành các đoạn theo tháng lịch. */
+export function splitByMonth(range: DateRange): DateRange[] {
+  const out: DateRange[] = [];
+  const [fy, fm, fd] = range.from.split('-').map(Number);
+  const end = range.to;
+  let cur = day(fy, fm - 1, fd);
+  while (iso(cur) <= end) {
+    const last = iso(day(cur.getFullYear(), cur.getMonth() + 1, 0));
+    out.push({ from: iso(cur), to: last < end ? last : end });
+    cur = day(cur.getFullYear(), cur.getMonth() + 1, 1);
+  }
+  return out;
+}

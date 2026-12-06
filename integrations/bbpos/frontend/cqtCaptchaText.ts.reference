@@ -1,0 +1,15 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/web/src/pages/cqtCaptchaText.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+/** Captcha CQT chỉ gồm chữ không dấu và số. Bộ gõ tiếng Việt (Telex/VNI) có thể biến chữ thành ký tự có dấu: bỏ dấu và ký tự lạ. */
+export function cleanCaptchaInput(v: string): string {
+  return v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').replace(/[^A-Za-z0-9]/g, '').slice(0, 20);
+}
+export const CAPTCHA_IME_HINT = 'Gõ captcha bằng bộ gõ tiếng Anh (tắt Telex/VNI), phân biệt chữ như trong ảnh.';
+export const captchaInputProps = { autoComplete: 'off', autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false, inputMode: 'text', lang: 'en' } as const;

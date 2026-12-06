@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-06",
+  "sourceCommit": "5a4770105ed8f00b4858dabaf863461efd774a5d",
+  "runtime": {
+    "node": "v24.22.3",
+    "npm": "11.19.1"
+  },
+  "dependencyInstall": {
+    "command": "npm ci --ignore-scripts --no-audit --no-fund",
+    "status": "PASS",
+    "packagesInstalled": 110,
+    "versionsAndIntegrity": "retained from source lockfile dependency closure"
+  },
+  "build": {
+    "command": "npm run build",
+    "status": "PASS",
+    "entry": "dist/index.js",
+    "declarations": "dist/index.d.ts"
+  },
+  "offlineTests": {
+    "command": "npm test",
+    "status": "PASS",
+    "testFiles": 8,
+    "checksPassed": 73,
+    "failingFiles": 0,
+    "networkAccess": "blocked in test child processes"
+  },
+  "offlineDemo": {
+    "command": "node examples/offline-demo.cjs",
+    "status": "PASS",
+    "invoiceCount": 1,
+    "transport": "injected synthetic fetch"
+  },
+  "privacyReview": {
+    "automatedCommand": "npm run privacy:check",
+    "status": "PASS",
+    "manualScope": "selected source, synthetic fixtures, integration references, documentation and Git metadata",
+    "details": "docs/privacy.md"
+  },
+  "notVerified": [
+    "live CQT login, endpoints or invoice completeness",
+    "cryptographic digital-signature verification",
+    "NestJS and React reference files as a standalone running app",
+    "production database, secret store or deployment"
+  ]
+}

@@ -1,0 +1,25 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/web/src/pages/CqtHtmlViewModal.tsx
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+import { Modal } from '../shared/ui';
+
+/**
+ * Hiển thị bản thể hiện HTML do CQT cấp (đã ghép script/ảnh trong gói ZIP gốc). HTML là nội dung chưa tin cậy:
+ * iframe chỉ có `allow-scripts`, KHÔNG có `allow-same-origin`, nên không đọc được token hay dữ liệu của BBPOS.
+ */
+export default function CqtHtmlViewModal({ html, title, onClose }: { html: string; title: string; onClose: () => void }) {
+  return (
+    <Modal title={title} onClose={onClose} wide>
+      <div role="note" className="muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 6 }}>
+        Bản thể hiện do Cổng Cơ Quan Thuế cấp, dựng từ gói ZIP gốc đã lưu. BBPOS chưa xác minh chữ ký số; chữ “Signature Valid” trong khung là của chính mẫu CQT, không phải kết quả kiểm của BBPOS.
+      </div>
+      <iframe title="Bản thể hiện hóa đơn từ CQT" sandbox="allow-scripts" srcDoc={html} style={{ width: '100%', height: '70vh', border: '1px solid var(--color-border)', background: '#fff' }} />
+    </Modal>
+  );
+}

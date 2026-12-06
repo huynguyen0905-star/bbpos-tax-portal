@@ -1,0 +1,134 @@
+{
+  "sourceProject": "bb-pos",
+  "sourceCommit": "5a4770105ed8f00b4858dabaf863461efd774a5d",
+  "sourceAuthority": "Authenticated source retrieval pinned to commit; original bytes verified against Git tree blob SHA-1",
+  "sourceHistoryIncluded": false,
+  "sourceAccountMetadataIncluded": false,
+  "coreAndTests": [
+    {
+      "path": "src/accounting-xml.ts",
+      "sourcePath": "apps/api/src/modules/accounting/accounting-xml.ts",
+      "sourceGitBlobSha1": "1845b33ecb1368829180e8509133f4282fde0213",
+      "sourceSha256": "a7b0bcbf62cd3e9c3d45f45bafd0b7ff965277cb614d84442b602940b01b26a6",
+      "packagedSha256": "a7b0bcbf62cd3e9c3d45f45bafd0b7ff965277cb614d84442b602940b01b26a6",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/cqt-invoice-list-excel.ts",
+      "sourcePath": "apps/api/src/modules/accounting/cqt-invoice-list-excel.ts",
+      "sourceGitBlobSha1": "2c3f83b927dc014717aac17b9c3f552268702c79",
+      "sourceSha256": "217df0cc2f8df09abd63607f0cd6af38f31a184c19dff87c0ad9eb7d0d90d25f",
+      "packagedSha256": "217df0cc2f8df09abd63607f0cd6af38f31a184c19dff87c0ad9eb7d0d90d25f",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/gdt-portal-captcha.ts",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-portal-captcha.ts",
+      "sourceGitBlobSha1": "c790652cb578560de0322d311711fdd300c2f23b",
+      "sourceSha256": "24e9be85bec4dfe39d29e8e13c893343fa496302e7ba42ac936dd968bcd0ed96",
+      "packagedSha256": "24e9be85bec4dfe39d29e8e13c893343fa496302e7ba42ac936dd968bcd0ed96",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/gdt-portal.client.ts",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-portal.client.ts",
+      "sourceGitBlobSha1": "84412e57faee09a5a2a41a8602cf186a834ec352",
+      "sourceSha256": "3f1a8a646efc6557614fd7565f07c55d8f8283ba00e46a935fc009cb5e272f56",
+      "packagedSha256": "3f1a8a646efc6557614fd7565f07c55d8f8283ba00e46a935fc009cb5e272f56",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/gdt-portal.mapping.ts",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-portal.mapping.ts",
+      "sourceGitBlobSha1": "12cb86ca6299dcb23796d3ee0328373e2d49df4d",
+      "sourceSha256": "5a2b012f47e904d7a37a75d2176cc9ea7b97216877307a73aa5c4dfdf8473b74",
+      "packagedSha256": "eba1d50121841778e67bc83bea41621c0883415f43a80e9867b4efb56722aa31",
+      "transformation": "removed hardcoded taxpayer identifier list; retained general name/series rules"
+    },
+    {
+      "path": "src/gdt-sold.ts",
+      "sourcePath": "apps/api/src/modules/accounting/gdt-sold.ts",
+      "sourceGitBlobSha1": "bed6059d92991f4177f1406d0e29b58cb77f426d",
+      "sourceSha256": "8ade84d96095bd828c5e78a1c3e8aac0653e710efa2582bfbb93d078210ab932",
+      "packagedSha256": "8ade84d96095bd828c5e78a1c3e8aac0653e710efa2582bfbb93d078210ab932",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/input-invoice-artifacts.ts",
+      "sourcePath": "apps/api/src/modules/accounting/input-invoice-artifacts.ts",
+      "sourceGitBlobSha1": "e8ef4ed82c1020f01c9ef6ed4659d8373a5a3841",
+      "sourceSha256": "4005c2e332bc8dea45c66e7392176bed1438d5a0e66d0e3f75286ee77831c217",
+      "packagedSha256": "4005c2e332bc8dea45c66e7392176bed1438d5a0e66d0e3f75286ee77831c217",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "src/sold-list-import.ts",
+      "sourcePath": "apps/api/src/modules/accounting/sold-list-import.ts",
+      "sourceGitBlobSha1": "6bd220582405885e2ffcf5b9ee08f7b46896507e",
+      "sourceSha256": "93a35f702beb3d1710c1d84364902549930ec8403f7c76a222fdb121ec18b529",
+      "packagedSha256": "93a35f702beb3d1710c1d84364902549930ec8403f7c76a222fdb121ec18b529",
+      "transformation": "unchanged source bytes"
+    },
+    {
+      "path": "test/ap-invoice-xml.test.ts",
+      "sourcePath": "apps/api/test/ap-invoice-xml.test.ts",
+      "sourceGitBlobSha1": "7b422332fb7c7fb291547297e190e323beceac9b",
+      "sourceSha256": "55e19c4b05d4b7690b6563af8ddd8eeb0ff060e06c26b27a9e1e0281738a5627",
+      "packagedSha256": "2e248d99b2ef4b026f3e07eede1585e6eea9ec4006db4eb2c54bee936eca0d2c",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/cqt-html-view.test.ts",
+      "sourcePath": "apps/api/test/cqt-html-view.test.ts",
+      "sourceGitBlobSha1": "ab1af13542f9aa2f83d3a8ccbbe0879fb7fd4319",
+      "sourceSha256": "99d902af231176228bc1bf699519ec9f9eedba4bdcf7efda89244c02792e8af5",
+      "packagedSha256": "4445bcfda6e35217a089536c23bf034ec5bce3c65c1f6feac43f3bfc04eef6ff",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/cqt-invoice-list-excel.test.ts",
+      "sourcePath": "apps/api/test/cqt-invoice-list-excel.test.ts",
+      "sourceGitBlobSha1": "48c1b24d8876032668845fe5be8d87e108deac4d",
+      "sourceSha256": "eedfa59333c23e4b4d99525a6ac8de0bff3ee3c60415780a69cf58d6e5f8dc48",
+      "packagedSha256": "120222c0ceb34f416274df956d17fd92a7ba160ce3d637ace147014eddd17ca4",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/gdt-portal-mapping.test.ts",
+      "sourcePath": "apps/api/test/gdt-portal-mapping.test.ts",
+      "sourceGitBlobSha1": "cd1d70e757aef864c0df8f6c0385a85f3858d2a8",
+      "sourceSha256": "7d1523cfc8a5628810a2aa0b3c59f4e9449fc88d8027fde2108d35fd46859fd5",
+      "packagedSha256": "db2d866833d665d30d074e3557619a864219ffd326924b94034ca6c8ef5aa5c0",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/gdt-portal.test.ts",
+      "sourcePath": "apps/api/test/gdt-portal.test.ts",
+      "sourceGitBlobSha1": "315c85cd1c5608e0e5ee90653a0c734a2aad8191",
+      "sourceSha256": "763b8d853f73e6b4ebd84a93f36fff483538f5e1357687496fe2ea441fcec3c8",
+      "packagedSha256": "fad4ae9a40b9c000f8ad64965d42ac02949ff419adbe06ee2ac25fcafd936e15",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/gdt-sold.test.ts",
+      "sourcePath": "apps/api/test/gdt-sold.test.ts",
+      "sourceGitBlobSha1": "5cef98bbf7f6c5ddf81fefeda65324017ead3e67",
+      "sourceSha256": "26728fc23c51cf2b8ad1a4f60130a78f9fa2db394022dfc507d19275a358e7fb",
+      "packagedSha256": "62e96fd09b777a79a6558999c98d96120ebf07a3f9ff21908fa8ab799550c87f",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    },
+    {
+      "path": "test/sold-list-import.test.ts",
+      "sourcePath": "apps/api/test/sold-list-import.test.ts",
+      "sourceGitBlobSha1": "82cdfa349e6cdb5b00a9f8df5c0a887356c01861",
+      "sourceSha256": "0296b1ec72301f405ba3ea88f61933ea05c314ba25aaa6aaf2499c75cf4b52af",
+      "packagedSha256": "b87cdad78f95d0eff5f3c090a49f4cf03371cd39364713d7fb638f6f8d24533c",
+      "transformation": "relocated imports; synthetic identity/credential fixtures; awaited async Excel test cases where needed"
+    }
+  ],
+  "integrationReferenceManifest": "../integrations/bbpos/reference-manifest.json",
+  "notes": [
+    "No production records, sessions, environment files, certificates or raw audit exports are included.",
+    "One optional deprecated-message field containing a dependency-maintainer email was removed from lock metadata. Dependency versions, tarball URLs and integrity values are unchanged."
+  ]
+}

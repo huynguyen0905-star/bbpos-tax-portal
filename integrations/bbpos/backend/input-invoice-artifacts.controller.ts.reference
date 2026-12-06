@@ -1,0 +1,310 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/api/src/modules/accounting/input-invoice-artifacts.controller.ts
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+/**
+ * Tệp của hóa đơn đầu vào, tách nguồn GDT / SELLER / PROVIDER / BBPOS (docs/design/input-invoice-artifacts.md).
+ * Không ghi đè dữ liệu đã có: chỉ điền input_invoices.xml / dòng hàng khi đang trống.
+ */
+import { extractInvoiceLookup } from './invoice-lookup';
+import { BadRequestException, Body, ConflictException, Controller, Get, Header, NotFoundException, Param, Post, Req, Res, StreamableFile } from '@nestjs/common';
+import { z } from 'zod';
+import { and, audit, db, eq, inArray, parse, Perm, sql } from '../../common';
+import type { AuthUser } from '../../auth';
+import * as s from '../../schema';
+import { docBytes, docPayload } from '../../storage/doc-files';
+import { GdtPortalClient, GdtPortalError, GdtPortalSessionExpired } from './gdt-portal.client';
+import { mapGdtLines } from './gdt-portal.mapping';
+import { insertXmlLines } from './input-invoice-lines';
+import { cqtCheckLabel, cqtStatusLabel, writeCqtListXlsx } from './cqt-invoice-list-excel';
+import {
+  ArtifactError, buildBulkZip, checkInvoiceXml, compareLineSources, decodeXml, inlineZipHtml, MAX_UPLOAD, safeName, safeUnzip, sha256, sniffKind,
+  type ArtifactKind, type ArtifactSource, type ManifestItem, type VerificationStatus,
+} from './input-invoice-artifacts';
+
+const SESSION_ID = 'main';
+const uuid = z.string().uuid();
+type Invoice = typeof s.inputInvoices.$inferSelect;
+type Artifact = typeof s.inputInvoiceArtifacts.$inferSelect;
+
+/** Lý do mặc định khi chưa có PDF người bán: BBPOS chưa có adapter nhà phát hành nào cho hóa đơn ĐẦU VÀO. */
+export const SELLER_PDF_ADAPTERS: { id: string; name: string }[] = [];
+export const NO_SELLER_PDF_REASON = 'Chưa có PDF người bán: BBPOS chưa có kết nối hợp lệ tới nhà phát hành của người bán này. Hãy tải lên PDF người bán gửi (email/cổng tra cứu của họ).';
+
+export function isMttInvoice(inv: Pick<Invoice, 'gdtBranch' | 'gdtProcessStatus'>) {
+  // Chỉ dựa trên trường CQT trả: nhánh tra cứu sco-query / ttxly=8 ("CQT đã nhận HĐ khởi tạo từ máy tính tiền").
+  return inv.gdtBranch === 'sco-query' || inv.gdtProcessStatus === '8';
+}
+
+@Controller('input-invoice-artifacts')
+export class InputInvoiceArtifactsController {
+  /** Thay được trong test (fetch giả); không phải provider Nest. */
+  client = new GdtPortalClient();
+
+  @Perm('cash.manage') @Get(':invoiceId')
+  async list(@Param('invoiceId') invoiceId: string) {
+    const inv = await this.invoice(invoiceId);
+    const artifacts = await db.select().from(s.inputInvoiceArtifacts).where(eq(s.inputInvoiceArtifacts.invoiceId, invoiceId));
+    const lines = await db.select({ source: s.inputInvoiceLines.source, derivedFields: s.inputInvoiceLines.derivedFields }).from(s.inputInvoiceLines).where(eq(s.inputInvoiceLines.invoiceId, invoiceId));
+    const pickBest = (ok: (a: Artifact) => boolean, order: ArtifactSource[]) => artifacts.filter(ok).sort((a, b) => order.indexOf(a.source as ArtifactSource) - order.indexOf(b.source as ArtifactSource))[0] ?? null;
+    const xml = pickBest((a) => a.kind === 'XML' && a.verificationStatus !== 'IDENTITY_MISMATCH' && a.verificationStatus !== 'INVALID', ['GDT', 'SELLER', 'PROVIDER']);
+    const gdtView = pickBest((a) => a.source === 'GDT' && (a.kind === 'HTML' || a.kind === 'PDF'), ['GDT']);
+    const sellerPdf = pickBest((a) => a.kind === 'PDF' && (a.source === 'SELLER' || a.source === 'PROVIDER'), ['PROVIDER', 'SELLER']);
+    const cqtDetail = (inv.certDetail as Record<string, unknown> | null)?.cqtDetail as Record<string, unknown> | undefined;
+    const cqtLines = cqtDetail ? mapGdtLines(cqtDetail) : [];
+    let xmlLines: { lineNo: number; description: string; qty: number; lineTotal: number; vatAmount: number }[] = [];
+    if (inv.xml) { const c = checkInvoiceXml(inv.xml, null); if (c.parsed) xmlLines = c.parsed.lines; }
+    const bySource: Record<string, number> = {};
+    for (const l of lines) bySource[l.source ?? 'UNKNOWN'] = (bySource[l.source ?? 'UNKNOWN'] ?? 0) + 1;
+    const lastGdtFailure = (inv.certDetail as Record<string, unknown> | null)?.gdtXmlFetch as { at?: string; reason?: string } | undefined;
+    return {
+      invoiceId, isMtt: isMttInvoice(inv), mttBasis: isMttInvoice(inv) ? (inv.gdtBranch === 'sco-query' ? 'Nhánh tra cứu CQT sco-query' : 'ttxly=8 từ CQT') : null,
+      invoiceNo: inv.invoiceNo, series: inv.series, mccqt: (inv.certDetail as Record<string, unknown> | null)?.mccqt ?? null,
+      lookup: extractInvoiceLookup(inv.xml, (inv.certDetail as Record<string, unknown> | null)?.mccqt as string | null),
+      artifacts: artifacts.map((a) => this.view(a)),
+      xml: xml ? { available: true, artifact: this.view(xml) }
+        : inv.xml ? { available: true, legacy: true, reason: 'XML đã lưu từ trước (chưa ghi nguồn/checksum lúc nhận). Tải lên lại hoặc lấy từ CQT để có bản có checksum.' }
+          : { available: false, reason: lastGdtFailure?.reason ? `Lần lấy từ CQT gần nhất thất bại: ${lastGdtFailure.reason}` : 'Chưa nhận XML. Bấm "Lấy XML từ CQT" (cần phiên CQT) hoặc tải lên XML/ZIP người bán gửi.', actions: ['FETCH_GDT', 'UPLOAD'] },
+      gdtView: gdtView ? { available: true, artifact: this.view(gdtView) } : { available: false, reason: 'Chưa có bản thể hiện của CQT (đi kèm ZIP tải từ cổng CQT).', actions: ['FETCH_GDT'] },
+      sellerPdf: sellerPdf ? { available: true, artifact: this.view(sellerPdf) } : { available: false, reason: NO_SELLER_PDF_REASON, adapters: SELLER_PDF_ADAPTERS, actions: ['UPLOAD'] },
+      bbposView: { available: true, note: 'Bản xem do BBPOS tự dựng từ dữ liệu đã lưu — KHÔNG phải bản gốc của người bán hay CQT.' },
+      signature: { status: 'NOT_VERIFIED', note: 'BBPOS chưa xác thực mật mã chữ ký số trên XML; có XML hay thấy trên cổng CQT không đồng nghĩa đã xác thực chữ ký.' },
+      lineSources: { counts: bySource, derivedLineCount: lines.filter((l) => (l.derivedFields ?? []).length).length, warnings: compareLineSources(cqtLines, xmlLines) },
+    };
+  }
+
+  @Perm('cash.manage') @Get('file/:artifactId')
+  async file(@Param('artifactId') artifactId: string, @Res({ passthrough: true }) res: { setHeader(k: string, v: string): void }) {
+    if (!uuid.safeParse(artifactId).success) throw new BadRequestException('Mã tệp không hợp lệ');
+    const [a] = await db.select().from(s.inputInvoiceArtifacts).where(eq(s.inputInvoiceArtifacts.id, artifactId));
+    if (!a?.fileId) throw new NotFoundException('Không tìm thấy tệp');
+    const bytes = await this.bytesOf(a.fileId);
+    if (!bytes) throw new NotFoundException('Nội dung tệp không còn trên kho lưu trữ');
+    if (sha256(bytes) !== a.sha256) throw new ConflictException('Checksum tệp không khớp bản ghi; tệp có thể đã bị thay đổi.');
+    res.setHeader('Content-Type', a.mime); res.setHeader('X-Content-SHA256', a.sha256); res.setHeader('X-Artifact-Source', a.source);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName(a.originalFilename ?? `${a.source}_${a.kind}`)}"`);
+    return new StreamableFile(Buffer.from(bytes));
+  }
+
+  /**
+   * Bản thể hiện HTML của CQT dựng lại từ GÓI ZIP gốc (script/CSS/ảnh của chính CQT được ghép vào), trả về một tài liệu tự chứa.
+   * Nơi hiển thị phải đặt trong iframe sandbox không có allow-same-origin. Tệp ZIP gốc và checksum không đổi.
+   */
+  @Perm('cash.manage') @Get('view/:artifactId') @Header('Content-Type', 'text/html; charset=utf-8')
+  async cqtView(@Param('artifactId') artifactId: string, @Res({ passthrough: true }) res: { setHeader(k: string, v: string): void }) {
+    if (!uuid.safeParse(artifactId).success) throw new BadRequestException('Mã tệp không hợp lệ');
+    const [a] = await db.select().from(s.inputInvoiceArtifacts).where(eq(s.inputInvoiceArtifacts.id, artifactId));
+    if (!a || a.kind !== 'HTML') throw new NotFoundException('Không tìm thấy bản thể hiện HTML');
+    const [zip] = a.parentId ? await db.select().from(s.inputInvoiceArtifacts).where(eq(s.inputInvoiceArtifacts.id, a.parentId)) : [];
+    const zipBytes = zip?.fileId ? await this.bytesOf(zip.fileId) : null;
+    if (!zip || !zipBytes) throw new NotFoundException('Không còn gói ZIP gốc để dựng bản thể hiện.');
+    if (sha256(zipBytes) !== zip.sha256) throw new ConflictException('Checksum gói ZIP không khớp bản ghi; không hiển thị.');
+    try {
+      const html = inlineZipHtml(safeUnzip(zipBytes), a.originalFilename ?? undefined);
+      res.setHeader('X-Artifact-Source', a.source); res.setHeader('X-Content-SHA256', zip.sha256);
+      res.setHeader('Content-Security-Policy', "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:");
+      return html;
+    } catch (e) { throw new BadRequestException(e instanceof ArtifactError ? e.message : 'Không dựng được bản thể hiện từ gói ZIP.'); }
+  }
+
+  @Perm('cash.manage') @Post(':invoiceId/upload')
+  async upload(@Param('invoiceId') invoiceId: string, @Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ filename: z.string().trim().min(1).max(200), base64: z.string().min(4).max(Math.ceil(MAX_UPLOAD * 4 / 3) + 8), role: z.enum(['XML', 'SELLER_PDF']) }).strict(), body);
+    const inv = await this.invoice(invoiceId);
+    const bytes = new Uint8Array(Buffer.from(b.base64.replace(/^data:[^,]*,/, ''), 'base64'));
+    if (!bytes.length || bytes.length > MAX_UPLOAD) throw new BadRequestException('Tệp rỗng hoặc vượt 10 MB');
+    const kind = sniffKind(bytes, b.filename);
+    try {
+      if (b.role === 'SELLER_PDF') {
+        if (kind?.kind !== 'PDF') throw new BadRequestException('Tệp không phải PDF (thiếu chữ ký %PDF-).');
+        const r = await this.store(inv, { source: 'SELLER', kind: 'PDF', mime: 'application/pdf', filename: b.filename, bytes, status: 'UNVERIFIED', reason: 'PDF do người dùng tải lên; BBPOS không kiểm nội dung PDF với XML.' }, req.user.id);
+        return { stored: [r] };
+      }
+      return { stored: await this.ingestXmlOrZip(inv, 'SELLER', b.filename, bytes, req.user.id) };
+    } catch (e) { throw this.toHttp(e); }
+  }
+
+  /** Lấy XML chính thức từ cổng CQT bằng phiên đã đăng nhập (người dùng đã tự nhập CAPTCHA khi đăng nhập). */
+  @Perm('cash.manage') @Post(':invoiceId/fetch-gdt')
+  async fetchGdt(@Param('invoiceId') invoiceId: string, @Req() req: { user: AuthUser }) {
+    const inv = await this.invoice(invoiceId);
+    const ctx = await this.gdtContext();
+    const r = await this.fetchGdtOne(inv, ctx, req.user.id);
+    if (!r.ok) throw new BadRequestException(r.reason);
+    return { branch: r.branch, stored: r.stored };
+  }
+
+  /**
+   * Tải XML gốc từ CQT cho nhiều hóa đơn, lần lượt từng cái (cổng giới hạn tốc độ; client đã có khoảng nghỉ).
+   * Trả kết quả từng hóa đơn để màn hình báo thành công/lỗi và cho tải lại. Phiên hết hạn thì dừng ngay, các hóa đơn còn lại ghi "chưa thử".
+   * KHÔNG vượt CAPTCHA: cần phiên CQT do người dùng đăng nhập sẵn.
+   */
+  @Perm('cash.manage') @Post('fetch-gdt-batch')
+  async fetchGdtBatch(@Body() body: unknown, @Req() req: { user: AuthUser }) {
+    const b = parse(z.object({ invoiceIds: z.array(uuid).min(1).max(50) }).strict(), body);
+    const ctx = await this.gdtContext();
+    const results: { invoiceId: string; label: string; status: 'OK' | 'FAILED' | 'NOT_TRIED'; reason: string | null; files: number }[] = [];
+    let stopped: string | null = null;
+    for (const id of b.invoiceIds) {
+      const [inv] = await db.select().from(s.inputInvoices).where(eq(s.inputInvoices.id, id));
+      if (!inv) { results.push({ invoiceId: id, label: '', status: 'FAILED', reason: 'Không tìm thấy hóa đơn.', files: 0 }); continue; }
+      const label = `${inv.series}-${inv.invoiceNo}`;
+      if (stopped) { results.push({ invoiceId: id, label, status: 'NOT_TRIED', reason: stopped, files: 0 }); continue; }
+      const r = await this.fetchGdtOne(inv, ctx, req.user.id);
+      if (r.ok) results.push({ invoiceId: id, label, status: 'OK', reason: null, files: r.stored.length });
+      else { results.push({ invoiceId: id, label, status: 'FAILED', reason: r.reason, files: 0 }); if (r.sessionExpired) stopped = 'Dừng vì phiên CQT hết hạn; đăng nhập lại và thử lại các hóa đơn này.'; }
+    }
+    return { total: results.length, ok: results.filter((x) => x.status === 'OK').length, failed: results.filter((x) => x.status === 'FAILED').length, notTried: results.filter((x) => x.status === 'NOT_TRIED').length, results };
+  }
+
+  /** Danh sách hóa đơn đúng mẫu bảng kê CQT (19 cột), theo khoảng ngày lập. */
+  @Perm('cash.manage') @Post('cqt-list-xlsx') @Header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  async cqtListXlsx(@Body() body: unknown, @Res({ passthrough: true }) res: { setHeader(k: string, v: string): void }) {
+    const b = parse(z.object({ from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).strict(), body);
+    if (b.from > b.to) throw new BadRequestException('Từ ngày phải trước hoặc bằng đến ngày.');
+    const rows = await db.select().from(s.inputInvoices).where(and(sql`${s.inputInvoices.issuedAt} >= ${b.from}`, sql`${s.inputInvoices.issuedAt} <= ${b.to}`)).orderBy(sql`${s.inputInvoices.issuedAt} ASC, ${s.inputInvoices.invoiceNo} ASC`).limit(5000);
+    const buf = await writeCqtListXlsx(rows.map((r) => ({
+      sellerTax: r.sellerTax, sellerName: r.sellerName, series: r.series, invoiceNo: r.invoiceNo, issuedAt: r.issuedAt, buyerTax: r.buyerTax, buyerName: r.buyerName,
+      subtotal: r.subtotal, vat: r.vat, total: r.total, templateNo: r.gdtTemplateNo, gdtInvoiceStatus: cqtStatusLabel(r.gdtInvoiceStatus), certStatus: cqtCheckLabel(r.gdtProcessStatus),
+    })), b.from, b.to);
+    res.setHeader('Content-Disposition', `attachment; filename="danh-sach-hoa-don-${b.from}_${b.to}.xlsx"`);
+    return new StreamableFile(buf);
+  }
+
+  @Perm('cash.manage') @Post('bulk-zip') @Header('Content-Type', 'application/zip')
+  async bulkZip(@Body() body: unknown, @Res({ passthrough: true }) res: { setHeader(k: string, v: string): void }) {
+    const b = parse(z.object({ invoiceIds: z.array(uuid).min(1).max(200) }).strict(), body);
+    const invs = await db.select().from(s.inputInvoices).where(inArray(s.inputInvoices.id, b.invoiceIds));
+    const arts = invs.length ? await db.select().from(s.inputInvoiceArtifacts).where(inArray(s.inputInvoiceArtifacts.invoiceId, invs.map((i) => i.id))) : [];
+    const files: { path: string; bytes: Uint8Array }[] = []; const manifest: ManifestItem[] = []; let total = 0;
+    for (const inv of invs) {
+      const label = safeName(`${inv.sellerTax}_${inv.series}_${inv.invoiceNo}`);
+      const mine = arts.filter((a) => a.invoiceId === inv.id && a.kind !== 'ZIP');
+      for (const a of mine) {
+        const bytes = a.fileId ? await this.bytesOf(a.fileId) : null;
+        if (!bytes || sha256(bytes) !== a.sha256) { manifest.push({ invoiceId: inv.id, invoiceLabel: label, file: null, source: a.source as ArtifactSource, kind: a.kind as ArtifactKind, sha256: a.sha256, missing: 'Nội dung tệp mất hoặc sai checksum' }); continue; }
+        total += bytes.length; if (total > 200 * 1024 * 1024) throw new BadRequestException('Tổng dung lượng vượt 200 MB; chọn ít hóa đơn hơn.');
+        const path = `${label}/${a.source}_${a.kind}_${a.sha256.slice(0, 8)}_${safeName(a.originalFilename ?? a.kind.toLowerCase())}`;
+        files.push({ path, bytes }); manifest.push({ invoiceId: inv.id, invoiceLabel: label, file: path, source: a.source as ArtifactSource, kind: a.kind as ArtifactKind, sha256: a.sha256 });
+      }
+      if (!mine.some((a) => a.kind === 'XML')) manifest.push({ invoiceId: inv.id, invoiceLabel: label, file: null, source: null, kind: 'XML', sha256: null, missing: inv.xml ? 'Chỉ có XML lưu kiểu cũ (không checksum nguồn)' : 'Chưa nhận XML' });
+      if (!mine.some((a) => a.kind === 'PDF' && a.source !== 'GDT' && a.source !== 'BBPOS')) manifest.push({ invoiceId: inv.id, invoiceLabel: label, file: null, source: null, kind: 'PDF', sha256: null, missing: NO_SELLER_PDF_REASON });
+    }
+    for (const id of b.invoiceIds.filter((id) => !invs.some((i) => i.id === id))) manifest.push({ invoiceId: id, invoiceLabel: '', file: null, source: null, kind: null, sha256: null, missing: 'Không tìm thấy hóa đơn' });
+    res.setHeader('Content-Disposition', 'attachment; filename="hoa-don-dau-vao.zip"');
+    return new StreamableFile(Buffer.from(buildBulkZip(files, manifest)));
+  }
+
+  // ── internals ──────────────────────────────────────────────────────────────
+  private async ingestXmlOrZip(inv: Invoice, source: ArtifactSource, filename: string, bytes: Uint8Array, userId: string) {
+    const kind = sniffKind(bytes, filename);
+    const identity = { sellerTax: inv.sellerTax, series: inv.series, invoiceNo: inv.invoiceNo };
+    const out: (ReturnType<InputInvoiceArtifactsController['view']> & { duplicate: boolean })[] = [];
+    if (kind?.kind === 'XML') {
+      const xml = decodeXml(bytes); const c = checkInvoiceXml(xml, identity);
+      if (c.status === 'INVALID' || c.status === 'IDENTITY_MISMATCH') throw new ArtifactError(c.reason ?? 'XML không hợp lệ', c.status);
+      out.push(await this.store(inv, { source, kind: 'XML', mime: 'application/xml', filename, bytes, status: c.status, reason: null }, userId));
+      await this.fillFromXml(inv, xml, c.parsed!);
+      return out;
+    }
+    if (kind?.kind !== 'ZIP') throw new ArtifactError('Tệp không phải XML hoặc ZIP.', 'BAD_KIND');
+    const entries = safeUnzip(bytes);
+    const xmls = entries.filter((e) => sniffKind(e.bytes, e.name)?.kind === 'XML' && /\.xml$/i.test(e.name));
+    const checked = xmls.map((e) => ({ e, xml: decodeXml(e.bytes), c: checkInvoiceXml(decodeXml(e.bytes), identity) }));
+    const match = checked.filter((x) => x.c.status === 'IDENTITY_MATCH');
+    if (!match.length) throw new ArtifactError(checked.find((x) => x.c.reason)?.c.reason ?? 'ZIP không chứa XML hóa đơn khớp định danh.', 'NO_MATCHING_XML');
+    const parent = await this.store(inv, { source, kind: 'ZIP', mime: 'application/zip', filename, bytes, status: 'STRUCTURE_OK', reason: null }, userId);
+    out.push(parent);
+    for (const m of match) out.push(await this.store(inv, { source, kind: 'XML', mime: 'application/xml', filename: m.e.name, bytes: m.e.bytes, status: 'IDENTITY_MATCH', reason: null, parentId: parent.id }, userId));
+    for (const e of entries) {
+      const k = sniffKind(e.bytes, e.name);
+      if (k?.kind === 'HTML' || k?.kind === 'PDF') out.push(await this.store(inv, { source, kind: k.kind, mime: k.mime, filename: e.name, bytes: e.bytes, status: 'UNVERIFIED', reason: source === 'GDT' ? 'Bản thể hiện kèm ZIP từ CQT' : null, parentId: parent.id }, userId));
+    }
+    await this.fillFromXml(inv, match[0].xml, match[0].c.parsed!);
+    return out;
+  }
+
+  /** Chỉ điền khi đang trống — không ghi đè XML/dòng hàng đã có. */
+  private async fillFromXml(inv: Invoice, xml: string, parsed: NonNullable<ReturnType<typeof checkInvoiceXml>['parsed']>) {
+    await db.transaction(async (tx) => {
+      const [cur] = await tx.select({ xml: s.inputInvoices.xml }).from(s.inputInvoices).where(eq(s.inputInvoices.id, inv.id)).for('update');
+      if (!cur?.xml) await tx.update(s.inputInvoices).set({ xml }).where(eq(s.inputInvoices.id, inv.id));
+      const [has] = await tx.select({ id: s.inputInvoiceLines.id }).from(s.inputInvoiceLines).where(eq(s.inputInvoiceLines.invoiceId, inv.id)).limit(1);
+      if (!has) await insertXmlLines(tx, { invoiceId: inv.id, inv: parsed });
+    });
+  }
+
+  private async store(inv: Invoice, a: { source: ArtifactSource; kind: ArtifactKind; mime: string; filename: string; bytes: Uint8Array; status: VerificationStatus; reason: string | null; parentId?: string }, userId: string) {
+    const hash = sha256(a.bytes);
+    const [dup] = await db.select().from(s.inputInvoiceArtifacts).where(and(eq(s.inputInvoiceArtifacts.invoiceId, inv.id), eq(s.inputInvoiceArtifacts.sha256, hash), eq(s.inputInvoiceArtifacts.kind, a.kind)));
+    if (dup) return { ...this.view(dup), duplicate: true };
+    const dataUrl = `data:${a.mime};base64,${Buffer.from(a.bytes).toString('base64')}`;
+    const [f] = await db.insert(s.docFiles).values({ entity: 'input_invoice_artifact', entityId: inv.id, name: safeName(a.filename), mime: a.mime, size: a.bytes.length, userId, ...(await docPayload('doc_files', dataUrl)) }).returning({ id: s.docFiles.id });
+    const [row] = await db.insert(s.inputInvoiceArtifacts).values({ invoiceId: inv.id, source: a.source, kind: a.kind, originalFilename: a.filename.slice(0, 200), mime: a.mime, size: a.bytes.length, sha256: hash, verificationStatus: a.status, failureReason: a.reason, fileId: f.id, parentId: a.parentId ?? null, createdBy: userId })
+      .onConflictDoNothing().returning();
+    if (!row) { const [again] = await db.select().from(s.inputInvoiceArtifacts).where(and(eq(s.inputInvoiceArtifacts.invoiceId, inv.id), eq(s.inputInvoiceArtifacts.sha256, hash), eq(s.inputInvoiceArtifacts.kind, a.kind))); return { ...this.view(again), duplicate: true }; }
+    return { ...this.view(row), duplicate: false };
+  }
+
+  private view(a: Artifact) {
+    return { id: a.id, source: a.source, kind: a.kind, originalFilename: a.originalFilename, mime: a.mime, size: a.size, sha256: a.sha256, fetchedAt: a.fetchedAt, verificationStatus: a.verificationStatus, failureReason: a.failureReason, fileId: a.fileId, parentId: a.parentId };
+  }
+  private async bytesOf(fileId: string) {
+    const [f] = await db.select().from(s.docFiles).where(eq(s.docFiles.id, fileId));
+    if (!f) return null;
+    const r = await docBytes(f.data, f.storageKey, f.mime);
+    return r ? new Uint8Array(r.bytes) : null;
+  }
+  private async gdtContext() {
+    const [sessionRow] = await db.select().from(s.gdtPortalSessions).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+    if (!sessionRow?.accessToken || (sessionRow.tokenExpiresAt && sessionRow.tokenExpiresAt.getTime() <= Date.now())) throw new ConflictException('Phiên CQT chưa kết nối hoặc đã hết hạn; đăng nhập CQT (nhập CAPTCHA) rồi thử lại.');
+    const [cfg] = await db.select({ companyTax: s.gdtPortalConfig.companyTax }).from(s.gdtPortalConfig).where(eq(s.gdtPortalConfig.id, 'main'));
+    return { session: { token: sessionRow.accessToken, cookies: sessionRow.sessionCookies ?? {} }, companyTax: cfg?.companyTax ?? null };
+  }
+  /** Lấy và lưu XML/ZIP của một hóa đơn từ CQT; không ném lỗi nghiệp vụ, trả kết quả để gọi lẻ hoặc hàng loạt. */
+  private async fetchGdtOne(inv: Invoice, ctx: { session: { token: string; cookies: Record<string, string> }; companyTax: string | null }, userId: string):
+    Promise<{ ok: true; branch: string; stored: ReturnType<InputInvoiceArtifactsController['view']>[] } | { ok: false; reason: string; sessionExpired: boolean }> {
+    // Giới hạn theo MST: chỉ lấy tệp cho hóa đơn mà người mua là MST của phiên CQT đang kết nối.
+    if (inv.buyerTax && ctx.companyTax && inv.buyerTax.replace(/[^0-9-]/g, '') !== ctx.companyTax.replace(/[^0-9-]/g, '')) return { ok: false, reason: 'MST người mua của hóa đơn khác MST tài khoản CQT đang kết nối.', sessionExpired: false };
+    const branches: ('query' | 'sco-query')[] = isMttInvoice(inv) ? ['sco-query', 'query'] : ['query', 'sco-query'];
+    let lastError: unknown = null;
+    for (const branch of branches) {
+      try {
+        const r = await this.client.exportXml(ctx.session, branch, { nbmst: inv.sellerTax, khhdon: inv.series, shdon: inv.invoiceNo, khmshdon: inv.gdtTemplateNo });
+        ctx.session.cookies = r.cookies;
+        await db.update(s.gdtPortalSessions).set({ sessionCookies: r.cookies, updatedAt: new Date() }).where(eq(s.gdtPortalSessions.id, SESSION_ID));
+        const stored = await this.ingestXmlOrZip(inv, 'GDT', `${safeName(`${inv.sellerTax}_${inv.series}_${inv.invoiceNo}`)}.${sniffKind(r.bytes)?.kind === 'ZIP' ? 'zip' : 'xml'}`, r.bytes, userId);
+        await this.noteFetch(inv, null);
+        await audit(db, { userId, action: 'GDT_XML_FETCH', entity: 'input_invoice', entityId: inv.id, detail: { branch, files: stored.map((x) => ({ kind: x.kind, sha256: x.sha256 })) } });
+        return { ok: true, branch, stored };
+      } catch (e) {
+        lastError = e;
+        if (e instanceof GdtPortalSessionExpired) break;
+        if (e instanceof GdtPortalError && e.code !== 'XML_UNAVAILABLE') break;
+      }
+    }
+    const reason = lastError instanceof GdtPortalError || lastError instanceof ArtifactError ? lastError.message : 'Không lấy được XML từ CQT.';
+    await this.noteFetch(inv, reason);
+    return { ok: false, reason, sessionExpired: lastError instanceof GdtPortalSessionExpired };
+  }
+  private async noteFetch(inv: Invoice, reason: string | null) {
+    const [cur] = await db.select({ certDetail: s.inputInvoices.certDetail }).from(s.inputInvoices).where(eq(s.inputInvoices.id, inv.id));
+    const cd = { ...((cur?.certDetail as Record<string, unknown>) ?? {}), gdtXmlFetch: { at: new Date().toISOString(), ok: !reason, reason } };
+    await db.update(s.inputInvoices).set({ certDetail: cd }).where(eq(s.inputInvoices.id, inv.id));
+  }
+  private async invoice(id: string) {
+    if (!uuid.safeParse(id).success) throw new BadRequestException('Mã hóa đơn không hợp lệ');
+    const [inv] = await db.select().from(s.inputInvoices).where(eq(s.inputInvoices.id, id));
+    if (!inv) throw new NotFoundException('Không tìm thấy hóa đơn');
+    return inv;
+  }
+  private toHttp(e: unknown) {
+    if (e instanceof ArtifactError) return new BadRequestException(e.message);
+    return e;
+  }
+}

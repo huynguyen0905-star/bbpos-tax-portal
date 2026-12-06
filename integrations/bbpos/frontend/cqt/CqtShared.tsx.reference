@@ -1,0 +1,169 @@
+/**
+ * REFERENCE ONLY — excluded from the standalone package build and tests.
+ * Source project: bb-pos
+ * Source path: apps/web/src/pages/cqt/CqtShared.tsx
+ * Source snapshot: 5a4770105ed8f00b4858dabaf863461efd774a5d
+ * Requires BBPOS host adapters; see docs/integration.md.
+ * Contains code only; runtime credentials and invoice data are not supplied.
+ */
+
+/**
+ * CqtShared — khối giao diện dùng chung cho hai trang Cổng Cơ Quan Thuế:
+ *   • Hóa đơn đầu vào (mua vào)  → InputInvoices.tsx
+ *   • Hóa đơn bán ra            → SoldInvoices.tsx
+ *
+ * Lý do tách: trước đây hai trang tự viết mỗi nơi một kiểu — ô CAPTCHA, nút, thanh tiến độ,
+ * cách hiện cảnh báo đều khác nhau, người dùng phải học lại cách đọc mỗi lần đổi tab.
+ * Ba khối dưới đây giữ MỘT bố cục, MỘT cách gọi tên, chỉ khác dữ liệu truyền vào.
+ *
+ * Không chứa logic gọi API: trang cha vẫn quyết định hành động, component chỉ trình bày.
+ */
+import type { ReactNode } from 'react';
+import { CAPTCHA_IME_HINT, captchaInputProps, cleanCaptchaInput } from '../cqtCaptchaText';
+
+type BadgeTone = 'green' | 'orange' | 'red' | '';
+
+/** Dòng trạng thái phiên CQT: chưa kết nối / còn N phút / hết hạn + nút đăng nhập. */
+export function CqtConnBanner({ connected, configured, minutesLeft, needLogin, onLogin, disabled, note, testId }: {
+  connected: boolean;
+  configured?: boolean;
+  minutesLeft: number | null;
+  needLogin?: boolean;
+  onLogin: () => void;
+  disabled?: boolean;
+  note?: string;
+  testId?: string;
+}) {
+  const text = needLogin
+    ? 'Cổng CQT từ chối phiên hiện tại.'
+    : !configured && configured !== undefined
+      ? 'Kết nối CQT chưa được bật.'
+      : !connected
+        ? 'Chưa kết nối Cổng Cơ Quan Thuế.'
+        : minutesLeft !== null && minutesLeft <= 0
+          ? 'Phiên CQT đã hết hạn.'
+          : `Phiên CQT còn khoảng ${minutesLeft} phút.`;
+  return (
+    <div role="alert" data-testid={testId ?? 'cqt-conn'} className="card" style={{ marginBottom: 10, padding: 10, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+      <span>{text}</span>
+      {(!connected || needLogin || (minutesLeft !== null && minutesLeft <= 30)) && (
+        <button className="btn primary" disabled={disabled} onClick={onLogin}>Đăng nhập cổng Cơ Quan Thuế</button>
+      )}
+      <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>{note ?? 'Kiểm tra mã trong ảnh rồi xác nhận đăng nhập.'}</span>
+    </div>
+  );
+}
+
+/** Khối nhập CAPTCHA: ảnh, ô đã điền sẵn gợi ý, nút hành động. Giống nhau ở cả hai trang. */
+export function CqtCaptchaCard({ title, image, value, suggestion, onChange, onEnter, busy, primaryLabel, onPrimary, onNew, onCancel, autoSend, extra, stateText, testId }: {
+  title: string;
+  image: string;
+  value: string;
+  suggestion?: string | null;
+  onChange: (v: string) => void;
+  onEnter?: () => void;
+  busy?: boolean;
+  primaryLabel: string;
+  onPrimary: () => void;
+  onNew?: () => void;
+  onCancel?: () => void;
+  autoSend?: { checked: boolean; onChange: (b: boolean) => void };
+  extra?: ReactNode;
+  /** dòng trạng thái nhỏ dưới cùng (vd "Cổng từ chối CAPTCHA, nhập lại") */
+  stateText?: string | null;
+  testId?: string;
+}) {
+  return (
+    <div className="card" data-testid={testId ?? 'cqt-captcha'} style={{ marginBottom: 12, padding: 12, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+      <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>{title}</span>
+      <img src={image} alt="CAPTCHA" style={{ height: 40, border: '1px solid var(--color-border)', background: '#fff' }} />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <input
+          className="input"
+          placeholder="Mã CAPTCHA"
+          autoFocus
+          value={value}
+          {...captchaInputProps}
+          title={CAPTCHA_IME_HINT}
+          onChange={(e) => onChange(cleanCaptchaInput(e.target.value))}
+          onKeyDown={(e) => { if (e.key === 'Enter') onEnter?.(); }}
+          style={{ width: 150 }}
+        />
+        <span className="muted" style={{ fontSize: 'var(--text-xs)', minHeight: 16 }}>
+          {suggestion ? <>Máy đọc: <b>{suggestion}</b> — sai thì sửa</> : 'Gõ mã trong ảnh (tắt Telex/VNI)'}
+        </span>
+      </div>
+      <button className="btn primary" disabled={busy || !value.trim()} onClick={onPrimary}>{busy ? 'Đang xử lý…' : primaryLabel}</button>
+      {onNew && <button className="btn" disabled={busy} onClick={onNew}>CAPTCHA mới</button>}
+      {extra}
+      {onCancel && <button className="btn" disabled={busy} onClick={onCancel}>Hủy</button>}
+      {autoSend && (
+        <label className="muted" style={{ fontSize: 'var(--text-xs)', display: 'flex', gap: 4, alignItems: 'center' }}>
+          <input type="checkbox" checked={autoSend.checked} onChange={(e) => autoSend.onChange(e.target.checked)} />
+          Tự gửi khi đủ 6 ký tự
+        </label>
+      )}
+      {stateText && <div className="err" style={{ flexBasis: '100%' }}>{stateText}</div>}
+    </div>
+  );
+}
+
+export type CqtStatus = 'running' | 'waiting' | 'done' | 'stopped';
+
+const STATUS_TEXT: Record<CqtStatus, { label: string; badge: BadgeTone }> = {
+  running: { label: 'Đang kéo', badge: 'orange' },
+  waiting: { label: 'Chờ CAPTCHA', badge: 'orange' },
+  done: { label: 'Hoàn tất', badge: 'green' },
+  stopped: { label: 'Dừng', badge: 'red' },
+};
+
+/** Khối tiến độ kéo tải: cùng một bố cục ở mua vào và bán ra. */
+export function CqtProgressCard({ title, status, pct, counters, note, warnings, hint, testId, valueNow, valueMax }: {
+  title: string;
+  status: CqtStatus;
+  pct: number;
+  /** Số liệu thô cho aria (mặc định dùng pct/100) — màn hình đọc bằng số hóa đơn thì truyền vào. */
+  valueNow?: number;
+  valueMax?: number;
+  counters: { label: string; value: string; strong?: boolean; testId?: string }[];
+  note?: string | null;
+  warnings?: string[];
+  hint?: ReactNode;
+  testId?: string;
+}) {
+  const s = STATUS_TEXT[status];
+  const barColor = status === 'done' ? 'var(--color-success)' : status === 'stopped' ? 'var(--color-danger, #dc2626)' : 'var(--color-primary)';
+  return (
+    <div className="card" data-testid={testId ?? 'cqt-progress'} style={{ marginBottom: 12, padding: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <b style={{ fontSize: 'var(--text-sm)' }}>{title}</b>
+        <span className={'badge ' + s.badge}>{s.label}</span>
+        <span style={{ flex: 1 }} />
+        <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>{pct}%</span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={title}
+        aria-valuemin={0}
+        aria-valuemax={valueMax ?? 100}
+        aria-valuenow={valueNow ?? pct}
+        style={{ height: 14, borderRadius: 7, background: 'var(--color-border)', overflow: 'hidden', marginTop: 8 }}
+      >
+        <div style={{ width: `${status === 'running' && pct === 0 ? 100 : pct}%`, height: '100%', background: barColor, transition: 'width .3s', opacity: status === 'running' && pct === 0 ? 0.4 : 1 }} />
+      </div>
+      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 8, fontSize: 'var(--text-sm)' }}>
+        {counters.map((c) => (
+          <span key={c.label} data-testid={c.testId} style={{ fontWeight: c.strong ? 700 : undefined }}>{c.label} {c.value}</span>
+        ))}
+      </div>
+      {note && <div className="err" style={{ marginTop: 6 }}>{note}</div>}
+      {hint && <div className="muted" style={{ marginTop: 6, fontSize: 'var(--text-sm)' }}>{hint}</div>}
+      {!!warnings?.length && (
+        <details style={{ marginTop: 6 }}>
+          <summary>{warnings.length} lưu ý</summary>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 'var(--text-xs)' }}>{warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
